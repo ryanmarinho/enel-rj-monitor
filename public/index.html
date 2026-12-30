@@ -1,0 +1,552 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>Monitor Enel RJ — Energia em Tempo Real</title>
+  <meta name="description" content="Painel interativo em tempo real das interrupções de energia da Enel Rio de Janeiro, atualizado a cada 5 minutos com mapa por município e bairro, histórico persistente e diário de quedas." />
+  <meta name="theme-color" content="#1554c0" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+  <link rel="manifest" href="./manifest.webmanifest" />
+  <link rel="icon" type="image/svg+xml" href="./icons/icon.svg" />
+  <link rel="apple-touch-icon" href="./icons/icon-192.png" />
+
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" crossorigin="" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- Top Header -->
+    <header class="topbar">
+      <div class="topbar-brand">
+        <div class="brand-logo" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none">
+            <path d="M13 2L4.5 13.5H11L9.5 22L19.5 10.5H13L13 2Z" fill="currentColor" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/>
+          </svg>
+        </div>
+        <div class="brand-text">
+          <h1>Monitor Enel RJ</h1>
+          <div class="brand-meta">
+            <span id="live-pill" class="live-pill">
+              <span class="live-dot"></span>
+              <span id="mode-label">Conectando...</span>
+            </span>
+            <span class="countdown-label" id="countdown-label">Próx. 05:00</span>
+          </div>
+        </div>
+      </div>
+
+      <nav class="desktop-tabs" aria-label="Navegação principal">
+        <button class="tab-btn is-active" data-tab="mapa">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 4.5 3 6.5v13l6-2 6 2 6-2v-13l-6 2zM9 4.5v13M15 6.5v13"/></svg>
+          <span>Mapa</span>
+        </button>
+        <button class="tab-btn" data-tab="ocorrencias">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/></svg>
+          <span>Ocorrências</span>
+          <span class="tab-badge" id="tab-badge-occ">0</span>
+        </button>
+        <button class="tab-btn" data-tab="historico">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 3v18h18"/><path d="M7 15l4-5 4 3 5-7"/></svg>
+          <span>Histórico</span>
+        </button>
+        <button class="tab-btn" data-tab="diario">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 8v4l3 3"/><circle cx="12" cy="12" r="9"/></svg>
+          <span>Meu Diário</span>
+          <span class="tab-badge is-alert" id="tab-badge-diary" hidden>ATIVO</span>
+        </button>
+      </nav>
+
+      <div class="topbar-actions">
+        <button id="btn-install" class="icon-btn install-btn" hidden title="Instalar app no celular ou PC">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3v12m0 0l-4-4m4 4l4-4M4 17v2a2 2 0 002 2h12a2 2 0 002-2v-2"/></svg>
+          <span>Instalar App</span>
+        </button>
+        <button id="btn-notify" class="icon-btn" title="Alertas de queda nos seus favoritos">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 8A6 6 0 006 8c0 7-3 9-3 9h18s-3-2-3-9M13.73 21a2 2 0 01-3.46 0"/></svg>
+        </button>
+        <button id="btn-refresh" class="icon-btn" title="Atualizar dados agora">
+          <svg class="spin-target" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a9 9 0 11-2.64-6.36L21 8"/><path d="M21 3v5h-5"/></svg>
+        </button>
+        <button id="btn-theme" class="icon-btn" title="Alternar modo claro/escuro">
+          <svg id="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32l1.41 1.41M2 12h2m16 0h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+          <svg id="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" hidden><path d="M21 12.79A9 9 0 1111.21 3 7 7 0 0021 12.79z"/></svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- Offline / Status Banner -->
+    <div id="status-banner" class="status-banner" hidden></div>
+
+    <!-- Main Workspace -->
+    <div class="workspace">
+      <!-- Left Sidebar (CPFL-inspired clean operational card + favorites + duration buckets) -->
+      <aside id="panel-resumo" class="sidebar view-panel is-mobile-active">
+        <!-- Search Card -->
+        <section class="card search-card">
+          <div class="search-group">
+            <label for="input-municipio" class="field-label">Município</label>
+            <div class="search-pill">
+              <svg class="search-prefix-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 21s-6-5.686-6-10a6 6 0 1112 0c0 4.314-6 10-6 10z"/><circle cx="12" cy="11" r="2.2"/></svg>
+              <input id="input-municipio" type="text" placeholder="Pesquisar cidade (66 municípios)" autocomplete="off" />
+              <button id="btn-clear-municipio" class="clear-inline-btn" hidden aria-label="Limpar cidade">&times;</button>
+              <button id="btn-search-municipio" class="search-circle-btn" aria-label="Buscar município">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+              </button>
+            </div>
+            <div id="dropdown-municipio" class="autocomplete-menu" hidden></div>
+          </div>
+
+          <div class="search-group">
+            <label for="input-bairro" class="field-label">Bairro</label>
+            <div class="search-pill">
+              <svg class="search-prefix-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 10.5L12 3l9 7.5V20a1 1 0 01-1 1h-5v-6H9v6H4a1 1 0 01-1-1v-9.5z"/></svg>
+              <input id="input-bairro" type="text" placeholder="Pesquisar bairro" autocomplete="off" />
+              <button id="btn-clear-bairro" class="clear-inline-btn" hidden aria-label="Limpar bairro">&times;</button>
+              <button id="btn-search-bairro" class="search-circle-btn" aria-label="Buscar bairro">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+              </button>
+            </div>
+            <div id="dropdown-bairro" class="autocomplete-menu" hidden></div>
+          </div>
+
+          <div class="scope-row">
+            <div class="scope-chip" id="scope-chip">
+              <span id="scope-title">Enel RJ (Concessão Completa)</span>
+            </div>
+            <div class="scope-actions">
+              <button id="btn-pin-scope" class="btn-chip" hidden title="Fixar este local nos favoritos">
+                <span>★ Fixar</span>
+              </button>
+              <button id="btn-reset-scope" class="btn-chip btn-ghost" hidden title="Voltar para todo o RJ">
+                <span>Ver RJ</span>
+              </button>
+            </div>
+          </div>
+        </section>
+
+        <!-- Pinned Favorites ("Meus Locais") -->
+        <section class="card favorites-card" id="favorites-section">
+          <div class="card-header-row">
+            <h2 class="section-title">★ Meus Locais Monitorados</h2>
+            <span class="hint-micro" id="favorites-hint">Busque sua cidade/bairro e fixe aqui</span>
+          </div>
+          <div id="favorites-list" class="favorites-list"></div>
+        </section>
+
+        <!-- Operational KPI Card (Directly mirrors the clean clarity of CPFL reference) -->
+        <section class="card kpi-card">
+          <div class="kpi-row">
+            <div class="kpi-icon blue">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M17 21v-2a4 4 0 00-4-4H5a4 4 0 00-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 00-3-3.87M16 3.13a4 4 0 010 7.75"/></svg>
+            </div>
+            <div class="kpi-body">
+              <div class="kpi-label-row">
+                <span class="kpi-label" id="kpi-crews-label">Equipes em atendimento na região</span>
+                <span class="stage-pill" id="stage-pill">Operação Normal</span>
+              </div>
+              <div class="kpi-value" id="kpi-crews">—</div>
+              <div class="kpi-sub" id="kpi-crews-sub"></div>
+            </div>
+          </div>
+
+          <div class="kpi-divider"></div>
+
+          <div class="kpi-row">
+            <div class="kpi-icon slate">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M16 21v-2a4 4 0 00-4-4H6a4 4 0 00-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 00-3-3.87"/><path d="M16 3.13a4 4 0 010 7.75"/></svg>
+            </div>
+            <div class="kpi-body">
+              <div class="kpi-label">Clientes Ativos</div>
+              <div class="kpi-value" id="kpi-active-clients">—</div>
+            </div>
+          </div>
+
+          <div class="kpi-divider"></div>
+
+          <div class="kpi-row kpi-row-occ">
+            <div class="kpi-icon red">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M13 2L4 14h7l-1 8 9-12h-7l1-8z"/><path d="M3 3l18 18" stroke-width="2.2"/></svg>
+            </div>
+            <div class="kpi-body">
+              <div class="kpi-label">Total de ocorrências</div>
+              <div class="kpi-value" id="kpi-total-occ">—</div>
+              <div class="split-bar" aria-label="Proporção emergenciais vs programadas">
+                <div class="split-bar-emerg" id="bar-emerg" style="width: 100%"></div>
+                <div class="split-bar-prog" id="bar-prog" style="width: 0%"></div>
+              </div>
+              <div class="split-legend">
+                <div class="split-item">
+                  <span class="dot dot-emerg"></span>
+                  <div>
+                    <div class="split-title">Ocorrências emergenciais</div>
+                    <div class="split-num" id="kpi-emerg-text">—</div>
+                  </div>
+                </div>
+                <div class="split-item">
+                  <span class="dot dot-prog"></span>
+                  <div>
+                    <div class="split-title">Ocorrências programadas</div>
+                    <div class="split-num" id="kpi-prog-text">—</div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="kpi-divider"></div>
+
+          <div class="kpi-row">
+            <div class="kpi-icon danger">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M17 21v-2a4 4 0 00-4-4H5a4 4 0 00-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 11l-4 4m0-4l4 4" stroke-width="2"/></svg>
+            </div>
+            <div class="kpi-body">
+              <div class="kpi-label">Clientes Interrompidos</div>
+              <div class="kpi-value-inline">
+                <span class="kpi-value is-danger" id="kpi-interrupted">—</span>
+                <span class="pct-pill" id="kpi-interrupted-pct">0%</span>
+              </div>
+              <div class="kpi-sub" id="kpi-forecast-sub"></div>
+            </div>
+          </div>
+
+          <div class="kpi-footer">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
+            <span>Última atualização Enel: <strong id="kpi-last-update">—</strong></span>
+          </div>
+        </section>
+
+        <!-- Interrupted Clients by Duration Bracket (CPFL reference right-bottom card) -->
+        <section class="card buckets-card">
+          <div class="card-header-row">
+            <h2 class="section-title">Clientes interrompidos por faixa horária</h2>
+          </div>
+          <div id="buckets-list" class="buckets-list"></div>
+        </section>
+      </aside>
+
+      <!-- Main Right Area -->
+      <main class="main-content">
+        <!-- VIEW 1: MAP -->
+        <section id="panel-mapa" class="view-panel is-active map-panel">
+          <div class="map-toolbar">
+            <button id="btn-map-back" class="map-pill-btn primary" hidden>
+              ← Voltar para todo o RJ
+            </button>
+            <div id="map-breadcrumb" class="map-pill-info">
+              Clique em um município para ver os bairros
+            </div>
+            <div class="map-toolbar-right">
+              <button id="btn-map-gps" class="map-pill-btn" title="Centralizar na minha localização">
+                📍 Minha localização
+              </button>
+            </div>
+          </div>
+
+          <div id="leaflet-map" class="leaflet-canvas"></div>
+
+          <!-- Floating Legend matching CPFL color ramp -->
+          <div class="map-legend-card" id="map-legend">
+            <div class="legend-title">% Interrupções</div>
+            <div class="legend-items">
+              <div class="legend-item"><span class="swatch" style="background:#cbd5e1"></span><span>0% Normal</span></div>
+              <div class="legend-item"><span class="swatch" style="background:#7dd3fc"></span><span>0 – 1%</span></div>
+              <div class="legend-item"><span class="swatch" style="background:#fde047"></span><span>1 – 5%</span></div>
+              <div class="legend-item"><span class="swatch" style="background:#fb923c"></span><span>5 – 15%</span></div>
+              <div class="legend-item"><span class="swatch" style="background:#f97316"></span><span>15 – 30%</span></div>
+              <div class="legend-item"><span class="swatch" style="background:#ef4444"></span><span>30 – 50%</span></div>
+              <div class="legend-item"><span class="swatch" style="background:#991b1b"></span><span>+50%</span></div>
+            </div>
+          </div>
+
+          <!-- Mobile floating quick-stats bar on Map -->
+          <div class="map-mobile-summary" id="map-mobile-summary"></div>
+        </section>
+
+        <!-- VIEW 2: OCCURRENCES -->
+        <section id="panel-ocorrencias" class="view-panel scroll-panel">
+          <div class="panel-inner">
+            <div class="panel-head">
+              <div>
+                <h2>Ocorrências Ativas <span id="occ-scope-subtitle" class="muted"></span></h2>
+                <p class="panel-desc">Lista completa em tempo real reportada pela Enel Distribuição Rio.</p>
+              </div>
+              <button id="btn-export-occ" class="btn-outline">Exportar CSV</button>
+            </div>
+
+            <!-- Quick Ranking Strip: Top Cities & Top Bairros -->
+            <div class="ranking-grid">
+              <div class="card compact-card">
+                <div class="card-header-row">
+                  <h3 class="section-title">Cidades mais afetadas agora</h3>
+                </div>
+                <div id="top-cities-chips" class="rank-chips"></div>
+              </div>
+              <div class="card compact-card">
+                <div class="card-header-row">
+                  <h3 class="section-title">Bairros mais afetados <span id="top-bairros-scope" class="muted"></span></h3>
+                </div>
+                <div id="top-bairros-chips" class="rank-chips"></div>
+              </div>
+            </div>
+
+            <!-- Filters -->
+            <div class="card filters-bar">
+              <input id="occ-filter-q" type="text" class="filter-input" placeholder="Filtrar por bairro, cidade, protocolo ou causa..." />
+              <select id="occ-filter-type" class="filter-select">
+                <option value="">Todos os tipos</option>
+                <option value="emergencial">Emergenciais</option>
+                <option value="programada">Programadas</option>
+              </select>
+              <select id="occ-filter-bucket" class="filter-select">
+                <option value="">Todas as durações</option>
+                <option value="lt1h">Abaixo de 1h</option>
+                <option value="h1_3">1h a 3h</option>
+                <option value="h3_6">3h a 6h</option>
+                <option value="h6_12">6h a 12h</option>
+                <option value="h12_24">12h a 24h</option>
+                <option value="h24_48">24h a 48h</option>
+                <option value="gt48h">Acima de 48h</option>
+              </select>
+              <select id="occ-sort" class="filter-select">
+                <option value="afetados">Ordenar: Mais afetados</option>
+                <option value="duracao">Ordenar: Maior duração</option>
+                <option value="recentes">Ordenar: Mais recentes</option>
+                <option value="chi">Ordenar: Maior CHI</option>
+              </select>
+            </div>
+
+            <div class="occ-meta-bar">
+              <span id="occ-count-label">Carregando...</span>
+              <button id="btn-clear-occ-filters" class="link-btn" hidden>Limpar filtros</button>
+            </div>
+
+            <div id="occ-list" class="occ-list"></div>
+            <div id="occ-load-more-wrap" class="load-more-wrap" hidden>
+              <button id="btn-occ-more" class="btn-outline">Carregar mais ocorrências</button>
+            </div>
+          </div>
+        </section>
+
+        <!-- VIEW 3: HISTORY & CHARTS -->
+        <section id="panel-historico" class="view-panel scroll-panel">
+          <div class="panel-inner">
+            <div class="panel-head">
+              <div>
+                <h2>Histórico &amp; Evolução <span id="hist-scope-subtitle" class="muted"></span></h2>
+                <p class="panel-desc" id="hist-persistence-info">Série histórica coletada automaticamente a cada 5 minutos.</p>
+              </div>
+              <div class="range-pills" role="group" aria-label="Período do histórico">
+                <button class="range-btn" data-range="6h">6h</button>
+                <button class="range-btn is-active" data-range="24h">24h</button>
+                <button class="range-btn" data-range="48h">48h</button>
+                <button class="range-btn" data-range="7d">7 dias</button>
+                <button class="range-btn" data-range="30d">30 dias</button>
+              </div>
+            </div>
+
+            <div class="hist-stats-row">
+              <div class="card mini-stat">
+                <span class="mini-stat-label">Pico de clientes sem luz</span>
+                <strong class="mini-stat-val is-danger" id="hist-peak-clients">—</strong>
+              </div>
+              <div class="card mini-stat">
+                <span class="mini-stat-label">Média no período</span>
+                <strong class="mini-stat-val" id="hist-avg-clients">—</strong>
+              </div>
+              <div class="card mini-stat">
+                <span class="mini-stat-label">Pico de ocorrências</span>
+                <strong class="mini-stat-val" id="hist-peak-occ">—</strong>
+              </div>
+              <div class="card mini-stat">
+                <span class="mini-stat-label">Coletas registradas</span>
+                <strong class="mini-stat-val" id="hist-points-count">—</strong>
+              </div>
+            </div>
+
+            <div class="card chart-card">
+              <div class="card-header-row">
+                <h3 class="section-title">Clientes sem energia ao longo do tempo</h3>
+                <button id="btn-export-history" class="link-btn">Exportar CSV</button>
+              </div>
+              <div class="chart-wrap">
+                <canvas id="chart-timeline"></canvas>
+              </div>
+              <p class="chart-note" id="chart-timeline-note"></p>
+            </div>
+
+            <div class="charts-two-col">
+              <div class="card chart-card">
+                <div class="card-header-row">
+                  <h3 class="section-title">Top 10 Municípios sem energia agora</h3>
+                </div>
+                <div class="chart-wrap chart-wrap-sm">
+                  <canvas id="chart-top-cities"></canvas>
+                </div>
+              </div>
+
+              <div class="card chart-card">
+                <div class="card-header-row">
+                  <h3 class="section-title">Causas &amp; Status das Ocorrências</h3>
+                </div>
+                <div id="causes-status-breakdown" class="breakdown-wrap"></div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- VIEW 4: PERSONAL OUTAGE DIARY -->
+        <section id="panel-diario" class="view-panel scroll-panel">
+          <div class="panel-inner">
+            <div class="panel-head">
+              <div>
+                <h2>Meu Diário de Quedas de Energia</h2>
+                <p class="panel-desc">Registre quando faltar luz na sua casa para acompanhar duração, frequência e gerar evidências para ressarcimento na Enel ou reclamação na ANEEL.</p>
+              </div>
+              <div class="diary-head-actions">
+                <button id="btn-export-diary" class="btn-outline">Exportar Relatório ANEEL (CSV)</button>
+              </div>
+            </div>
+
+            <!-- Live Outage Stopwatch Card -->
+            <div class="card diary-hero-card" id="diary-hero-card">
+              <div id="diary-idle-view">
+                <div class="diary-hero-text">
+                  <h3>Faltou energia aí agora?</h3>
+                  <p>Inicie o cronômetro com 1 toque. O app anexa automaticamente o número da ocorrência e os dados oficiais da Enel RJ na sua cidade/bairro.</p>
+                </div>
+                <div class="diary-hero-controls">
+                  <input id="diary-quick-mun" type="text" class="filter-input" placeholder="Cidade (ex: Maricá, Niterói...)" />
+                  <input id="diary-quick-bairro" type="text" class="filter-input" placeholder="Bairro (opcional)" />
+                  <button id="btn-start-outage" class="btn-danger-lg">⚡ Faltou luz agora!</button>
+                </div>
+              </div>
+
+              <div id="diary-active-view" hidden>
+                <div class="active-outage-badge">● QUEDA EM ANDAMENTO</div>
+                <div class="active-timer" id="diary-live-timer">00:00:00</div>
+                <div class="active-meta" id="diary-active-meta"></div>
+                <div class="diary-hero-controls">
+                  <input id="diary-active-protocol" type="text" class="filter-input" placeholder="Protocolo Enel (opcional)" />
+                  <input id="diary-active-notes" type="text" class="filter-input" placeholder="Observações (ex: queda após chuva, oscilação)" />
+                  <button id="btn-stop-outage" class="btn-success-lg">✅ A luz voltou!</button>
+                </div>
+              </div>
+            </div>
+
+            <!-- Personal 30-day Reliability Summary -->
+            <div class="hist-stats-row">
+              <div class="card mini-stat">
+                <span class="mini-stat-label">Quedas nos últimos 30 dias</span>
+                <strong class="mini-stat-val is-danger" id="diary-stat-count">0</strong>
+              </div>
+              <div class="card mini-stat">
+                <span class="mini-stat-label">Total sem energia (30d)</span>
+                <strong class="mini-stat-val" id="diary-stat-hours">0h 00m</strong>
+              </div>
+              <div class="card mini-stat">
+                <span class="mini-stat-label">Maior queda registrada</span>
+                <strong class="mini-stat-val" id="diary-stat-longest">0h 00m</strong>
+              </div>
+              <div class="card mini-stat">
+                <span class="mini-stat-label">Persistência do Diário</span>
+                <strong class="mini-stat-val" id="diary-sync-status">Local + Navegador</strong>
+              </div>
+            </div>
+
+            <!-- Emergency Quick Actions -->
+            <div class="card emergency-card">
+              <h3 class="section-title">Canais Oficiais de Emergência — Enel RJ</h3>
+              <div class="emergency-grid">
+                <a class="emergency-btn whatsapp" href="https://wa.me/5521996019608" target="_blank" rel="noopener">
+                  <strong>WhatsApp Elena (Enel RJ)</strong>
+                  <span>(21) 99601-9608 • Registrar falta de luz</span>
+                </a>
+                <a class="emergency-btn phone" href="tel:08002800120">
+                  <strong>Central 24h Enel RJ</strong>
+                  <span>0800 28 00 120 • Ligação gratuita</span>
+                </a>
+                <a class="emergency-btn portal" href="https://www.enel.com.br/pt/Para_Voce/central-de-interrupcoes-de-energia.html" target="_blank" rel="noopener">
+                  <strong>Central de Interrupções Enel</strong>
+                  <span>Ressarcimento e status da unidade</span>
+                </a>
+                <a class="emergency-btn aneel" href="tel:167">
+                  <strong>ANEEL Fiscalização</strong>
+                  <span>Disque 167 • Abrir reclamação</span>
+                </a>
+              </div>
+            </div>
+
+            <!-- Manual Past Outage Form -->
+            <details class="card manual-diary-card">
+              <summary class="section-title">+ Registrar queda anterior manualmente</summary>
+              <form id="form-manual-diary" class="manual-diary-form">
+                <div class="form-row">
+                  <label>Início<input id="manual-start" type="datetime-local" required /></label>
+                  <label>Retorno<input id="manual-end" type="datetime-local" required /></label>
+                </div>
+                <div class="form-row">
+                  <label>Município<input id="manual-mun" type="text" required placeholder="Ex: São Gonçalo" /></label>
+                  <label>Bairro<input id="manual-bairro" type="text" placeholder="Ex: Alcântara" /></label>
+                </div>
+                <div class="form-row">
+                  <label>Protocolo Enel<input id="manual-protocol" type="text" placeholder="Opcional" /></label>
+                  <label>Observações<input id="manual-notes" type="text" placeholder="Ex: Sem luz durante temporal" /></label>
+                </div>
+                <button type="submit" class="btn-primary">Salvar no Diário</button>
+              </form>
+            </details>
+
+            <!-- Logged Entries List -->
+            <div class="card">
+              <div class="card-header-row">
+                <h3 class="section-title">Histórico das suas quedas registradas</h3>
+                <div class="backup-actions">
+                  <button id="btn-backup-export" class="link-btn">Backup JSON</button>
+                  <label class="link-btn import-label">Importar JSON<input id="input-backup-import" type="file" accept="application/json" hidden /></label>
+                </div>
+              </div>
+              <div id="diary-entries-list" class="diary-entries-list"></div>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <!-- Android / Mobile Bottom Navigation Bar -->
+    <nav class="mobile-bottom-nav" aria-label="Navegação mobile">
+      <button class="mnav-btn is-active" data-mobile-tab="resumo">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
+        <span>Resumo</span>
+      </button>
+      <button class="mnav-btn" data-mobile-tab="mapa">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 4.5 3 6.5v13l6-2 6 2 6-2v-13l-6 2zM9 4.5v13M15 6.5v13"/></svg>
+        <span>Mapa</span>
+      </button>
+      <button class="mnav-btn" data-mobile-tab="ocorrencias">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/></svg>
+        <span>Lista</span>
+      </button>
+      <button class="mnav-btn" data-mobile-tab="historico">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 3v18h18"/><path d="M7 15l4-5 4 3 5-7"/></svg>
+        <span>Histórico</span>
+      </button>
+      <button class="mnav-btn" data-mobile-tab="diario">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 8v4l3 3"/><circle cx="12" cy="12" r="9"/></svg>
+        <span>Diário</span>
+      </button>
+    </nav>
+  </div>
+
+  <!-- Toast notifications -->
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js" crossorigin=""></script>
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

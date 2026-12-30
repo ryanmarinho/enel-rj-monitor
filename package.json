@@ -1,0 +1,15 @@
+{
+  "name": "enel-rj-monitor",
+  "version": "1.0.0",
+  "description": "Painel interativo em tempo real de monitoramento de energia da Enel RJ com persistência e PWA para PC e Android",
+  "type": "module",
+  "scripts": {
+    "start": "node server.mjs",
+    "collect": "node scripts/collect.mjs",
+    "build-geo": "node scripts/build-geo.mjs",
+    "sync-cloud": "node scripts/sync-to-cloud.mjs"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  }
+}

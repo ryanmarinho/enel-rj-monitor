@@ -1,0 +1,44 @@
+{
+  "name": "Monitor Enel RJ — Falta de Luz em Tempo Real",
+  "short_name": "Enel RJ",
+  "description": "Painel interativo em tempo real de quedas de energia, mapa por município e bairro, histórico e diário de ocorrências da Enel Rio de Janeiro.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "background_color": "#0b1220",
+  "theme_color": "#1554c0",
+  "lang": "pt-BR",
+  "categories": ["utilities", "weather", "navigation"],
+  "icons": [
+    {
+      "src": "./icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "./icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "./icons/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    }
+  ],
+  "shortcuts": [
+    {
+      "name": "Mapa de Energia RJ",
+      "short_name": "Mapa",
+      "url": "./#mapa"
+    },
+    {
+      "name": "Registrar Falta de Luz",
+      "short_name": "Meu Diário",
+      "url": "./#diario"
+    }
+  ]
+}
