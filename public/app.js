@@ -161,8 +161,7 @@ function showToast(msg) {
 
 function initTheme() {
   const saved = localStorage.getItem(LS.theme);
-  const prefersDark = window.matchMedia?.('(prefers-color-scheme: dark)').matches;
-  const theme = saved || (prefersDark ? 'dark' : 'light');
+  const theme = saved || 'light';
   applyTheme(theme);
 }
 
@@ -844,22 +843,19 @@ function initMap() {
     zoom: 8,
     zoomSnap: 0.5,
     minZoom: 7,
-    maxZoom: 17
+    maxZoom: 17,
+    zoomControl: false
   });
+  L.control.zoom({ position: 'bottomleft' }).addTo(state.map);
   updateMapBaseTiles();
   loadMunicipiosGeo();
 }
 
 function updateMapBaseTiles() {
   if (!state.map) return;
-  const isDark = document.documentElement.getAttribute('data-theme') === 'dark';
-  const url = isDark
-    ? 'https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png'
-    : 'https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png';
-  if (state.baseTiles) state.map.removeLayer(state.baseTiles);
-  state.baseTiles = L.tileLayer(url, {
-    attribution: '&copy; OpenStreetMap &copy; CARTO | Dados: Enel RJ',
-    subdomains: 'abcd',
+  if (state.baseTiles) return;
+  state.baseTiles = L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+    attribution: '&copy; OpenStreetMap | Dados: Enel RJ',
     maxZoom: 19
   }).addTo(state.map);
 }
@@ -1492,11 +1488,13 @@ function switchTab(tab) {
 function switchMobileTab(tab) {
   state.mobileTab = tab;
   document.querySelectorAll('.mnav-btn').forEach(b => b.classList.toggle('is-active', b.dataset.mobileTab === tab));
-  $('panel-resumo').classList.toggle('is-mobile-active', tab === 'resumo');
+  const isResumo = tab === 'resumo';
+  $('panel-resumo').classList.toggle('is-mobile-active', isResumo);
+  document.querySelector('.main-content').classList.toggle('is-mobile-visible', !isResumo);
   document.querySelectorAll('.main-content .view-panel').forEach(p => {
     p.classList.toggle('is-mobile-active', p.id === `panel-${tab}`);
   });
-  if (tab === 'mapa' && state.map) setTimeout(() => state.map.invalidateSize(), 60);
+  if (tab === 'mapa' && state.map) setTimeout(() => state.map.invalidateSize(), 80);
   if (tab === 'historico') renderCharts();
 }
 

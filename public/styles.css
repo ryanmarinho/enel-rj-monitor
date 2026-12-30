@@ -820,6 +820,18 @@ button, input, select {
 
 .map-mobile-summary { display: none; }
 
+/* Custom Leaflet styling & dark map tiles */
+[data-theme="dark"] .leaflet-tile-pane {
+  filter: invert(1) hue-rotate(180deg) brightness(0.92) contrast(0.94) saturate(0.7);
+}
+[data-theme="dark"] .leaflet-container {
+  background: #0b1220;
+}
+.leaflet-bottom.leaflet-left {
+  margin-bottom: 14px;
+  margin-left: 4px;
+}
+
 /* Custom Leaflet tooltips */
 .enel-tooltip {
   background: var(--surface) !important;
@@ -1297,7 +1309,14 @@ button, input, select {
 /* Responsive: Tablets & Android Phones */
 @media (max-width: 960px) {
   .desktop-tabs { display: none; }
-  .brand-text h1 { font-size: 15px; }
+  .topbar { padding: 0 10px; gap: 6px; }
+  .brand-logo { width: 32px; height: 32px; border-radius: 9px; }
+  .brand-logo svg { width: 18px; height: 18px; }
+  .brand-text h1 { font-size: 14px; }
+  .brand-meta { gap: 6px; font-size: 10.5px; flex-wrap: nowrap; }
+  .live-pill { white-space: nowrap; }
+  .topbar-actions { gap: 4px; flex-shrink: 0; }
+  .icon-btn { height: 34px; min-width: 34px; padding: 0 7px; }
   .install-btn span { display: none; }
 
   .workspace {
@@ -1306,7 +1325,7 @@ button, input, select {
     height: calc(100dvh - var(--topbar-h) - var(--mnav-h) - env(safe-area-inset-bottom, 0px));
   }
 
-  .sidebar {
+  .sidebar.view-panel {
     width: 100%;
     max-width: none;
     min-width: 0;
@@ -1315,12 +1334,15 @@ button, input, select {
     display: none;
   }
 
-  .sidebar.is-mobile-active { display: flex; }
+  .sidebar.view-panel.is-mobile-active { display: flex; }
 
   .main-content {
     height: 100%;
     width: 100%;
+    display: none;
   }
+
+  .main-content.is-mobile-visible { display: flex; }
 
   .main-content .view-panel { display: none; }
   .main-content .view-panel.is-mobile-active { display: flex; }
@@ -1364,30 +1386,44 @@ button, input, select {
   .panel-inner { padding: 12px 12px 28px; }
   .occ-list { grid-template-columns: 1fr; }
 
+  .map-toolbar { top: 8px; left: 8px; right: 8px; gap: 6px; }
+  .map-pill-btn, .map-pill-info { padding: 6px 10px; font-size: 11.5px; }
+
+  .leaflet-bottom.leaflet-left { margin-bottom: 66px; }
+  .leaflet-control-attribution { display: none; }
+
   .map-legend-card {
-    right: 10px;
-    bottom: 68px;
-    padding: 8px 10px;
-    min-width: 110px;
+    right: 8px;
+    bottom: 66px;
+    padding: 7px 9px;
+    min-width: 102px;
   }
+  .legend-title { font-size: 10.5px; margin-bottom: 5px; }
+  .legend-item { font-size: 10.5px; gap: 6px; }
+  .swatch { width: 11px; height: 11px; }
 
   .map-mobile-summary {
     display: flex;
     align-items: center;
     justify-content: space-between;
+    gap: 8px;
     position: absolute;
-    left: 10px;
-    right: 10px;
-    bottom: 10px;
+    left: 8px;
+    right: 8px;
+    bottom: 8px;
     z-index: 460;
     background: var(--surface);
     border: 1px solid var(--border);
-    border-radius: 14px;
-    padding: 10px 14px;
+    border-radius: 12px;
+    padding: 9px 12px;
     box-shadow: var(--shadow);
-    font-size: 12.5px;
+    font-size: 12px;
     font-weight: 700;
   }
 
   .toast-container { bottom: calc(var(--mnav-h) + 14px); }
+}
+
+@media (max-width: 420px) {
+  .countdown-label { display: none; }
 }
