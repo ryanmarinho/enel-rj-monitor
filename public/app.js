@@ -1,4 +1,4 @@
-/* Monitor Enel RJ — Frontend App (Desktop PC + Android PWA) */
+/* Monitor Enel RJ v2.0 — Frontend App (Desktop PC + Android PWA) */
 
 const CLOUD_RAW_BASE = 'https://raw.githubusercontent.com/ryanmarinho/enel-rj-monitor/data';
 const POLL_MS = 5 * 60 * 1000;
@@ -13,23 +13,31 @@ const BUCKET_META = [
   { key: 'gt48h', label: 'Acima de 48 horas', color: '#7f1d1d' }
 ];
 
+const RISK_LABEL = {
+  baixo: 'Risco Baixo',
+  moderado: 'Risco Moderado',
+  alto: 'Risco Alto',
+  critico: 'Risco Crítico'
+};
+
 const LS = {
   theme: 'enelrj_theme',
   favorites: 'enelrj_favorites_v1',
   diary: 'enelrj_diary_v1',
   notify: 'enelrj_notify_v1',
-  lastSnap: 'enelrj_last_snapshot_v1',
-  lastOcc: 'enelrj_last_occ_v1'
+  lastSnap: 'enelrj_last_snapshot_v2',
+  lastOcc: 'enelrj_last_occ_v2'
 };
 
 const state = {
-  mode: 'detecting', // 'local-sqlite' | 'cloud' | 'offline'
+  mode: 'detecting',
   snapshot: null,
   occurrences: [],
   historyPoints: [],
   historyRange: '24h',
-  selectedMunicipio: null, // string name
-  selectedBairro: null,    // string name
+  selectedMunicipio: null,
+  selectedBairro: null,
+  selectedRegionFilter: '',
   favorites: [],
   diary: [],
   notifyEnabled: false,
@@ -37,7 +45,8 @@ const state = {
   activeTab: 'mapa',
   mobileTab: 'resumo',
   occPageLimit: 60,
-  occFilters: { q: '', type: '', bucket: '', sort: 'afetados' },
+  occFilters: { q: '', type: '', bucket: '', quick: 'all', sort: 'afetados' },
+  citiesFilters: { q: '', region: '', sort: 'semLuz', onlyAffected: false },
   nextRefreshAt: Date.now() + POLL_MS,
   map: null,
   baseTiles: null,
@@ -48,6 +57,7 @@ const state = {
   gpsMarker: null,
   chartTimeline: null,
   chartTopCities: null,
+  chartRegions: null,
   deferredInstallPrompt: null
 };
 
@@ -161,8 +171,7 @@ function showToast(msg) {
 
 function initTheme() {
   const saved = localStorage.getItem(LS.theme);
-  const theme = saved || 'light';
-  applyTheme(theme);
+  applyTheme(saved || 'light');
 }
 
 function applyTheme(theme) {
@@ -171,8 +180,7 @@ function applyTheme(theme) {
   const isDark = theme === 'dark';
   $('icon-sun').toggleAttribute('hidden', !isDark);
   $('icon-moon').toggleAttribute('hidden', isDark);
-  updateMapBaseTiles();
-  if (state.historyPoints.length) renderCharts();
+  if (state.snapshot) renderCharts();
 }
 
 function registerPwa() {
@@ -266,7 +274,7 @@ async function loadData(forceLive = false) {
   try {
     if (state.mode === 'local-sqlite') {
       if (forceLive) {
-        showToast('Consultando Enel RJ ao vivo...');
+        showToast('Consultando Enel RJ, INMET e Clima ao vivo...');
         await fetchJsonWithTimeout('./api/refresh', 35000, { method: 'POST' });
       }
       const [snap, occ] = await Promise.all([
@@ -284,7 +292,6 @@ async function loadData(forceLive = false) {
       state.occurrences = occ.items || [];
     }
 
-    // Cache snapshot for instant offline recovery
     try {
       localStorage.setItem(LS.lastSnap, JSON.stringify(state.snapshot));
       localStorage.setItem(LS.lastOcc, JSON.stringify(state.occurrences.slice(0, 600)));
@@ -296,10 +303,9 @@ async function loadData(forceLive = false) {
     checkFavoriteAlerts();
     renderAll();
     await loadHistory();
-    if (forceLive) showToast('Dados da Enel RJ atualizados!');
+    if (forceLive) showToast('Dados atualizados!');
   } catch (err) {
     console.warn('Erro ao carregar dados:', err);
-    // Fallback to cached snapshot
     if (!state.snapshot) {
       try {
         const cachedSnap = localStorage.getItem(LS.lastSnap);
@@ -379,7 +385,6 @@ async function loadFavorites() {
     try {
       const res = await fetchJsonWithTimeout('./api/favorites', 4000);
       if (Array.isArray(res.favorites) && res.favorites.length) {
-        // Merge server + local
         const byId = new Map(state.favorites.map(f => [f.id, f]));
         for (const f of res.favorites) byId.set(f.id, f);
         state.favorites = Array.from(byId.values());
@@ -476,39 +481,94 @@ function getScopedMetrics() {
   const snap = state.snapshot;
   if (!snap) return null;
 
+  const findRegionWeather = regionId => {
+    const r = (snap.regions || []).find(x => x.id === regionId) || (snap.regions || [])[0];
+    return r?.weather ? { ...r.weather, regionName: r.name } : null;
+  };
+
   if (!state.selectedMunicipio) {
+    const s = snap.summary;
+    const topW = (snap.regions || []).reduce((worst, r) => {
+      if (!r.weather) return worst;
+      if (!worst || (r.weather.gustKmh || 0) > (worst.gustKmh || 0)) return { ...r.weather, regionName: r.name };
+      return worst;
+    }, null);
     return {
       scopeLabel: `Enel RJ (${snap.meta.totalMunicipios} municípios)`,
       crewsLabel: 'Equipes em atendimento na região',
-      crews: snap.summary.equipesEmAtendimento,
+      crews: s.equipesEmAtendimento,
       crewsSub: `${snap.meta.municipiosComOcorrencia} de ${snap.meta.totalMunicipios} municípios com ocorrências`,
-      activeClients: snap.summary.clientesAtivos,
-      interrupted: snap.summary.clientesInterrompidos,
-      pctInterrupted: snap.summary.pctInterrompidos,
-      totalOcc: snap.summary.totalOcorrencias,
-      emergOcc: snap.summary.ocorrenciasEmergenciais,
-      progOcc: snap.summary.ocorrenciasProgramadas,
-      buckets: snap.summary.buckets,
+      activeClients: s.clientesAtivos,
+      interrupted: s.clientesInterrompidos,
+      pctInterrupted: s.pctInterrompidos,
+      deltaClients: snap.trends?.deltaClientsPrev ?? null,
+      totalOcc: s.totalOcorrencias,
+      emergOcc: s.ocorrenciasEmergenciais,
+      progOcc: s.ocorrenciasProgramadas,
+      buckets: s.buckets,
+      chiTotal: s.chiTotal || 0,
+      avgDurH: s.avgDuracaoH || 0,
+      maxDurH: s.maxDuracaoH || 0,
+      crit6hOcc: s.criticas6h?.ocorrencias || 0,
+      crit6hClients: s.criticas6h?.clientes || 0,
+      overdueOcc: s.previsoes?.atrasadas || 0,
+      overdueClients: s.previsoes?.atrasadasClientes || 0,
+      loadCliPerCrew: s.clientesPorEquipe || 0,
+      loadOccPerCrew: s.ocorrenciasPorEquipe || 0,
+      pipeline: {
+        prep: s.pipeline?.preparacao?.occ || 0,
+        desl: s.pipeline?.deslocamento?.occ || 0,
+        exec: s.pipeline?.execucao?.occ || 0
+      },
+      previsoes: s.previsoes || null,
+      weather: topW,
       forecast: ''
     };
   }
 
   const mNorm = normalize(state.selectedMunicipio);
   const mun = snap.municipalities.find(m => normalize(m.municipio) === mNorm);
+  const regW = findRegionWeather(mun?.regionId);
 
   if (!state.selectedBairro) {
+    const munDelta = snap.trends?.munDeltaPrev?.[mun?.municipio] ?? null;
+    const occList = state.occurrences.filter(o => normalize(o.m) === mNorm);
+    const crit6Cli = occList.filter(o => o.d >= 6).reduce((a, o) => a + o.a, 0);
+    const overdueCli = occList.filter(o => o.ov).reduce((a, o) => a + o.a, 0);
     return {
-      scopeLabel: mun ? mun.municipio : state.selectedMunicipio,
+      scopeLabel: mun ? `${mun.municipio}${mun.regionName ? ` • ${mun.regionName}` : ''}` : state.selectedMunicipio,
       crewsLabel: `Equipes em atividade (${mun?.municipio || state.selectedMunicipio})`,
       crews: mun?.equipesAtivas ?? 0,
-      crewsSub: mun ? `${fmtInt(mun.equipesTotal)} equipes totais na base regional • ${mun.bairrosAfetados} bairros afetados` : '',
+      crewsSub: mun ? `${fmtInt(mun.equipesTotal)} equipes na base regional • ${mun.bairrosAfetados} bairros afetados` : '',
       activeClients: mun?.clientesTotais ?? 0,
       interrupted: mun?.clientesSemLuz ?? 0,
       pctInterrupted: mun?.pctInterrompidos ?? 0,
+      deltaClients: munDelta,
       totalOcc: mun?.totalOcorrencias ?? 0,
       emergOcc: mun?.emergenciais ?? 0,
       progOcc: mun?.programadas ?? 0,
       buckets: mun?.buckets || { lt1h: 0, h1_3: 0, h3_6: 0, h6_12: 0, h12_24: 0, h24_48: 0, gt48h: 0 },
+      chiTotal: mun?.chiTotal || 0,
+      avgDurH: mun?.avgDuracaoH || 0,
+      maxDurH: mun?.maxDuracaoH || 0,
+      crit6hOcc: mun?.criticas6h || 0,
+      crit6hClients: crit6Cli,
+      overdueOcc: mun?.atrasadas || 0,
+      overdueClients: overdueCli,
+      loadCliPerCrew: mun?.clientesPorEquipe || 0,
+      loadOccPerCrew: mun?.equipesAtivas > 0 ? Number((mun.totalOcorrencias / mun.equipesAtivas).toFixed(1)) : mun?.totalOcorrencias || 0,
+      pipeline: {
+        prep: mun?.pipeline?.preparacao || 0,
+        desl: mun?.pipeline?.deslocamento || 0,
+        exec: mun?.pipeline?.execucao || 0
+      },
+      previsoes: {
+        comPrevisao: mun?.comPrevisao || 0,
+        semPrevisao: Math.max(0, (mun?.totalOcorrencias || 0) - (mun?.comPrevisao || 0)),
+        pctComPrevisao: mun?.totalOcorrencias > 0 ? Number(((mun.comPrevisao / mun.totalOcorrencias) * 100).toFixed(1)) : 0,
+        atrasadas: mun?.atrasadas || 0
+      },
+      weather: regW,
       forecast: ''
     };
   }
@@ -525,6 +585,11 @@ function getScopedMetrics() {
   const emergOcc = bairroInfo?.emergenciais ?? bOccs.filter(o => !isScheduled(o.tp)).length;
   const progOcc = bairroInfo?.programadas ?? bOccs.filter(o => isScheduled(o.tp)).length;
   const pct = mun?.clientesTotais ? Number(((affected / mun.clientesTotais) * 100).toFixed(2)) : 0;
+  const chiSum = bOccs.reduce((s, o) => s + (o.chi || 0), 0);
+  const avgD = bOccs.length ? bOccs.reduce((s, o) => s + o.d, 0) / bOccs.length : 0;
+  const maxD = bOccs.length ? Math.max(...bOccs.map(o => o.d)) : 0;
+  const crit6 = bOccs.filter(o => o.d >= 6);
+  const overdue = bOccs.filter(o => o.ov);
 
   return {
     scopeLabel: `${state.selectedBairro} • ${mun?.municipio || state.selectedMunicipio}`,
@@ -534,12 +599,49 @@ function getScopedMetrics() {
     activeClients: mun?.clientesTotais ?? 0,
     interrupted: affected,
     pctInterrupted: pct,
+    deltaClients: null,
     totalOcc,
     emergOcc,
     progOcc,
     buckets: bairroInfo?.buckets || { lt1h: 0, h1_3: 0, h3_6: 0, h6_12: 0, h12_24: 0, h24_48: 0, gt48h: 0 },
+    chiTotal: chiSum,
+    avgDurH: avgD,
+    maxDurH: maxD,
+    crit6hOcc: crit6.length,
+    crit6hClients: crit6.reduce((s, o) => s + o.a, 0),
+    overdueOcc: overdue.length,
+    overdueClients: overdue.reduce((s, o) => s + o.a, 0),
+    loadCliPerCrew: mun?.clientesPorEquipe || 0,
+    loadOccPerCrew: mun?.equipesAtivas > 0 ? Number((mun.totalOcorrencias / mun.equipesAtivas).toFixed(1)) : 0,
+    pipeline: {
+      prep: bOccs.filter(o => normalize(o.st).includes('prepara')).length,
+      desl: bOccs.filter(o => normalize(o.st).includes('desloc')).length,
+      exec: bOccs.filter(o => normalize(o.st).includes('execu')).length
+    },
+    previsoes: {
+      comPrevisao: bOccs.filter(o => o.pr).length,
+      semPrevisao: bOccs.filter(o => !o.pr).length,
+      pctComPrevisao: bOccs.length ? Number(((bOccs.filter(o => o.pr).length / bOccs.length) * 100).toFixed(1)) : 0,
+      atrasadas: overdue.length
+    },
+    weather: regW,
     forecast: bairroInfo?.previsao || bOccs.find(o => o.pr)?.pr || ''
   };
+}
+
+function renderInmetBanner() {
+  const alerts = state.snapshot?.weatherAlerts?.rjAlerts || [];
+  const banner = $('inmet-banner');
+  if (!alerts.length) {
+    banner.hidden = true;
+    return;
+  }
+  const top = alerts[0];
+  const isSevere = /grande perigo|perigo$/i.test(top.severidade) && !/potencial/i.test(top.severidade);
+  banner.classList.toggle('is-severe', isSevere);
+  $('inmet-banner-sev').textContent = `INMET • ${top.severidade}`;
+  $('inmet-banner-text').textContent = `${top.descricao} no RJ (${top.municipiosCount} municípios até ${top.fim})${alerts.length > 1 ? ` +${alerts.length - 1} alerta(s)` : ''}`;
+  banner.hidden = false;
 }
 
 function renderScopeHeader() {
@@ -584,6 +686,7 @@ function renderKpis() {
   $('kpi-active-clients').textContent = fmtInt(m.activeClients);
   $('kpi-total-occ').textContent = fmtInt(m.totalOcc);
   $('tab-badge-occ').textContent = fmtInt(m.totalOcc);
+  $('tab-badge-cities').textContent = fmtInt(snap.meta.municipiosComOcorrencia || snap.meta.totalMunicipios);
 
   const emergPct = m.totalOcc > 0 ? (m.emergOcc / m.totalOcc) * 100 : 0;
   const progPct = m.totalOcc > 0 ? (m.progOcc / m.totalOcc) * 100 : 0;
@@ -598,6 +701,18 @@ function renderKpis() {
   pctEl.textContent = fmtPct(m.pctInterrupted);
   pctEl.classList.toggle('is-ok', m.interrupted === 0);
 
+  // Trend delta pill
+  const deltaEl = $('kpi-interrupted-delta');
+  if (m.deltaClients !== null && m.deltaClients !== 0) {
+    const up = m.deltaClients > 0;
+    deltaEl.textContent = `${up ? '▲ +' : '▼ '}${fmtInt(m.deltaClients)}`;
+    deltaEl.className = `delta-pill ${up ? 'is-up' : 'is-down'}`;
+    deltaEl.title = 'Variação em relação à coleta anterior';
+    deltaEl.hidden = false;
+  } else {
+    deltaEl.hidden = true;
+  }
+
   $('kpi-forecast-sub').textContent = m.forecast
     ? `Previsão de retorno mais próxima: ${m.forecast}`
     : m.interrupted === 0
@@ -605,6 +720,56 @@ function renderKpis() {
       : '';
 
   $('kpi-last-update').textContent = snap.meta.enelLastUpdate || fmtDateTimeBR(snap.meta.collectedAt);
+
+  // Operational Intelligence Card
+  $('intel-chi').textContent = fmtInt(Math.round(m.chiTotal));
+  $('intel-avg-dur').textContent = m.avgDurH > 0 ? fmtHours(m.avgDurH) : '0 min';
+  $('intel-max-dur').textContent = m.maxDurH > 0 ? `Máx: ${fmtHours(m.maxDurH)}` : 'Sem ativas';
+  $('intel-crit6').textContent = fmtInt(m.crit6hOcc);
+  $('intel-crit6-sub').textContent = `${fmtInt(m.crit6hClients)} clientes`;
+  $('intel-overdue').textContent = fmtInt(m.overdueOcc);
+  $('intel-overdue-sub').textContent = m.overdueClients > 0 ? `${fmtInt(m.overdueClients)} cli. atrasados` : 'nenhuma vencida';
+  $('intel-load').textContent = fmtInt(m.loadCliPerCrew);
+  $('intel-load-sub').textContent = `cli/eq • ${m.loadOccPerCrew} ocorr/eq`;
+
+  if (m.weather) {
+    $('intel-weather-pill').textContent = m.weather.regionName;
+    $('intel-weather-main').textContent = `${m.weather.tempC}°C • ${m.weather.gustKmh} km/h`;
+    $('intel-weather-sub').textContent = `${m.weather.weatherLabel}${m.weather.rainMm > 0 ? ` (${m.weather.rainMm}mm)` : ''} • ${RISK_LABEL[m.weather.risk] || ''}`;
+  } else {
+    $('intel-weather-main').textContent = '—';
+    $('intel-weather-sub').textContent = 'Sem leitura';
+  }
+
+  // Field Pipeline Bar
+  const pTot = m.pipeline.prep + m.pipeline.desl + m.pipeline.exec;
+  $('pipeline-total-label').textContent = `${fmtInt(pTot)} ocorrências`;
+  $('pipe-bar-prep').style.width = pTot ? `${(m.pipeline.prep / pTot) * 100}%` : '0%';
+  $('pipe-bar-desl').style.width = pTot ? `${(m.pipeline.desl / pTot) * 100}%` : '0%';
+  $('pipe-bar-exec').style.width = pTot ? `${(m.pipeline.exec / pTot) * 100}%` : '0%';
+  $('pipe-prep-val').textContent = fmtInt(m.pipeline.prep);
+  $('pipe-desl-val').textContent = fmtInt(m.pipeline.desl);
+  $('pipe-exec-val').textContent = fmtInt(m.pipeline.exec);
+
+  // Forecast Horizon Mini-Breakdown
+  const fp = m.previsoes;
+  const fBlock = $('sidebar-forecast-block');
+  if (fp) {
+    fBlock.hidden = false;
+    $('forecast-cov-pct').textContent = `${fp.pctComPrevisao ?? 0}% com previsão`;
+    const pills = [];
+    if (fp.atrasadas > 0) pills.push(`<span class="fpill is-overdue">⏰ ${fmtInt(fp.atrasadas)} atrasadas</span>`);
+    if (fp.prox1h !== undefined) {
+      pills.push(`<span class="fpill is-soon">≤1h: ${fmtInt(fp.prox1h)}</span>`);
+      pills.push(`<span class="fpill">1–3h: ${fmtInt(fp.prox3h)}</span>`);
+      pills.push(`<span class="fpill">3–6h: ${fmtInt(fp.prox6h)}</span>`);
+      pills.push(`<span class="fpill">+6h: ${fmtInt(fp.mais6h)}</span>`);
+    }
+    pills.push(`<span class="fpill">Sem prev.: ${fmtInt(fp.semPrevisao || 0)}</span>`);
+    $('forecast-horizon-pills').innerHTML = pills.join('');
+  } else {
+    fBlock.hidden = true;
+  }
 
   // Duration buckets
   const bucketsEl = $('buckets-list');
@@ -627,17 +792,18 @@ function renderKpis() {
   bucketsEl.querySelectorAll('.bucket-row').forEach(btn => {
     btn.addEventListener('click', () => {
       state.occFilters.bucket = btn.dataset.bucket;
+      state.occFilters.quick = 'all';
       $('occ-filter-bucket').value = btn.dataset.bucket;
+      syncQuickFilterButtons();
       switchTab('ocorrencias');
       renderOccurrences();
     });
   });
 
   // Mobile map quick summary bar
-  const mobSum = $('map-mobile-summary');
-  mobSum.innerHTML = `
-    <span>${escapeHtml(m.scopeLabel)}</span>
-    <span style="color:var(--danger);font-variant-numeric:tabular-nums">${fmtInt(m.interrupted)} sem luz • ${fmtInt(m.totalOcc)} ocorr.</span>`;
+  $('map-mobile-summary').innerHTML = `
+    <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escapeHtml(m.scopeLabel)}</span>
+    <span style="color:var(--danger);font-variant-numeric:tabular-nums;white-space:nowrap">${fmtInt(m.interrupted)} sem luz • ${fmtInt(m.totalOcc)} ocorr.</span>`;
 }
 
 function renderFavorites() {
@@ -694,6 +860,150 @@ function renderFavorites() {
 }
 
 /* ========================================================================== */
+/*                    NEW: REGIONS, WEATHER & 66 CITIES TAB                   */
+/* ========================================================================== */
+
+function renderRegionsAndCities() {
+  const snap = state.snapshot;
+  if (!snap) return;
+
+  // 1. INMET Alerts Section
+  const alerts = snap.weatherAlerts?.rjAlerts || [];
+  const inmetWrap = $('inmet-cards-section');
+  if (!alerts.length) {
+    inmetWrap.innerHTML = `
+      <div class="inmet-card is-ok">
+        <div class="inmet-card-head">
+          <span class="inmet-card-title">✅ INMET Rio de Janeiro — Sem alertas meteorológicos severos ativos</span>
+          <span class="inmet-card-meta">${fmtInt(snap.weatherAlerts?.nationalCount || 0)} avisos ativos em outros estados</span>
+        </div>
+      </div>`;
+  } else {
+    inmetWrap.innerHTML = alerts.map(a => {
+      const isSevere = /grande perigo|perigo$/i.test(a.severidade) && !/potencial/i.test(a.severidade);
+      return `
+        <div class="inmet-card ${isSevere ? 'is-severe' : ''}">
+          <div class="inmet-card-head">
+            <span class="inmet-card-title">⛈️ INMET — ${escapeHtml(a.descricao)} (${escapeHtml(a.severidade)})</span>
+            <span class="inmet-card-meta">Vigência: ${escapeHtml(a.inicio)} até ${escapeHtml(a.fim)} • ${fmtInt(a.municipiosCount)} municípios no RJ</span>
+          </div>
+          ${a.riscos?.length ? `<div class="inmet-card-body"><strong>Riscos:</strong> ${escapeHtml(a.riscos.join(' '))}</div>` : ''}
+          ${a.municipiosSample?.length ? `<div class="inmet-card-meta"><strong>Cidades afetadas no RJ:</strong> ${escapeHtml(a.municipiosSample.join(', '))}${a.municipiosCount > a.municipiosSample.length ? ` e mais ${a.municipiosCount - a.municipiosSample.length}` : ''}</div>` : ''}
+        </div>`;
+    }).join('');
+  }
+
+  // 2. 7 Macro-Regions Cards
+  const regions = snap.regions || [];
+  const regSelect = $('cities-filter-region');
+  if (regSelect.options.length <= 1 && regions.length) {
+    for (const r of regions) {
+      const opt = document.createElement('option');
+      opt.value = r.id;
+      opt.textContent = r.name;
+      regSelect.appendChild(opt);
+    }
+  }
+  regSelect.value = state.citiesFilters.region;
+  $('btn-clear-region-filter').hidden = !state.citiesFilters.region;
+
+  $('regions-grid').innerHTML = regions.map(r => {
+    const w = r.weather;
+    const isSel = state.citiesFilters.region === r.id;
+    return `
+      <button class="region-card ${isSel ? 'is-selected' : ''}" data-region-id="${escapeHtml(r.id)}">
+        <div class="region-head">
+          <div>
+            <div class="region-name">${escapeHtml(r.name)}</div>
+            <div class="region-ref">${escapeHtml(r.refCity)} • ${r.municipiosComOcorrencia}/${r.municipiosTotal} cidades</div>
+          </div>
+          ${w ? `<span class="risk-pill risk-${escapeHtml(w.risk)}">${escapeHtml(RISK_LABEL[w.risk] || w.risk)}</span>` : ''}
+        </div>
+        <div class="region-metrics">
+          <div class="rm-item"><span>Sem luz</span><strong class="${r.clientesSemLuz > 0 ? 'danger' : ''}">${fmtInt(r.clientesSemLuz)}</strong></div>
+          <div class="rm-item"><span>Ocorrências</span><strong>${fmtInt(r.totalOcorrencias)}</strong></div>
+          <div class="rm-item"><span>Equipes</span><strong>${fmtInt(r.equipesAtivas)}</strong></div>
+          <div class="rm-item"><span>% Rede</span><strong>${fmtPct(r.pctInterrompidos)}</strong></div>
+          <div class="rm-item"><span>Críticas ≥6h</span><strong>${fmtInt(r.criticas6h)}</strong></div>
+          <div class="rm-item"><span>CHI</span><strong>${fmtInt(Math.round(r.chiTotal))}</strong></div>
+        </div>
+        <div class="region-weather-bar">
+          ${w
+            ? `<span>🌡️ ${w.tempC}°C • ${escapeHtml(w.weatherLabel)}</span><span>💨 ${w.gustKmh} km/h • 🌧️ ${w.maxRainProb6h}% (6h)</span>`
+            : `<span>Clima indisponível</span>`}
+        </div>
+      </button>`;
+  }).join('');
+
+  $('regions-grid').querySelectorAll('[data-region-id]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const id = btn.dataset.regionId;
+      state.citiesFilters.region = state.citiesFilters.region === id ? '' : id;
+      renderRegionsAndCities();
+    });
+  });
+
+  // 3. Full 66 Municipalities Table
+  const { q, region, sort, onlyAffected } = state.citiesFilters;
+  const qn = normalize(q);
+  const deltaMap = snap.trends?.munDeltaPrev || {};
+
+  let rows = snap.municipalities.filter(m => {
+    if (region && m.regionId !== region) return false;
+    if (onlyAffected && m.clientesSemLuz === 0 && m.totalOcorrencias === 0) return false;
+    if (qn && !normalize(m.municipio).includes(qn) && !normalize(m.topBairro || '').includes(qn) && !normalize(m.regionName || '').includes(qn)) return false;
+    return true;
+  });
+
+  rows = rows.slice();
+  if (sort === 'pct') rows.sort((a, b) => b.pctInterrompidos - a.pctInterrompidos || b.clientesSemLuz - a.clientesSemLuz);
+  else if (sort === 'occ') rows.sort((a, b) => b.totalOcorrencias - a.totalOcorrencias);
+  else if (sort === 'chi') rows.sort((a, b) => (b.chiTotal || 0) - (a.chiTotal || 0));
+  else if (sort === 'crit6h') rows.sort((a, b) => (b.criticas6h || 0) - (a.criticas6h || 0));
+  else if (sort === 'atrasadas') rows.sort((a, b) => (b.atrasadas || 0) - (a.atrasadas || 0));
+  else if (sort === 'carga') rows.sort((a, b) => (b.clientesPorEquipe || 0) - (a.clientesPorEquipe || 0));
+  else if (sort === 'nome') rows.sort((a, b) => a.municipio.localeCompare(b.municipio, 'pt-BR'));
+  else rows.sort((a, b) => b.clientesSemLuz - a.clientesSemLuz || b.totalOcorrencias - a.totalOcorrencias);
+
+  const tbody = $('cities-tbody');
+  if (!rows.length) {
+    tbody.innerHTML = '<tr><td colspan="12" class="empty-state">Nenhum município encontrado com os filtros atuais.</td></tr>';
+    return;
+  }
+
+  tbody.innerHTML = rows.map(m => {
+    const d = deltaMap[m.municipio] || 0;
+    const dHtml = d !== 0 ? `<span class="delta-mini ${d > 0 ? 'up' : 'down'}">${d > 0 ? `+${fmtInt(d)}` : fmtInt(d)}</span>` : '';
+    return `
+      <tr data-city-row="${escapeHtml(m.municipio)}">
+        <td>
+          <div class="city-cell-main">${escapeHtml(m.municipio)}</div>
+          <div class="city-cell-sub">${escapeHtml(m.regionName || '')}</div>
+        </td>
+        <td class="num"><strong style="color:${m.clientesSemLuz > 0 ? 'var(--danger)' : 'var(--success)'}">${fmtInt(m.clientesSemLuz)}</strong>${dHtml}</td>
+        <td class="num">${fmtPct(m.pctInterrompidos)}</td>
+        <td class="num">${fmtInt(m.totalOcorrencias)}</td>
+        <td class="num">${fmtInt(m.equipesAtivas)}<span class="muted">/${fmtInt(m.equipesTotal)}</span></td>
+        <td class="num">${fmtInt(m.clientesPorEquipe || 0)}</td>
+        <td class="num" style="color:${(m.criticas6h || 0) > 0 ? 'var(--danger)' : 'inherit'}">${fmtInt(m.criticas6h || 0)}</td>
+        <td class="num" style="color:${(m.atrasadas || 0) > 0 ? 'var(--warning)' : 'inherit'}">${fmtInt(m.atrasadas || 0)}</td>
+        <td class="num">${m.avgDuracaoH > 0 ? fmtHours(m.avgDuracaoH) : '—'}</td>
+        <td class="num">${fmtInt(Math.round(m.chiTotal || 0))}</td>
+        <td>${m.topBairro ? `${escapeHtml(m.topBairro)} <span class="muted">(${fmtInt(m.topBairroAfetados)})</span>` : '<span class="muted">—</span>'}</td>
+        <td><button class="link-btn" data-open-city="${escapeHtml(m.municipio)}">Mapa →</button></td>
+      </tr>`;
+  }).join('');
+
+  tbody.querySelectorAll('[data-city-row]').forEach(tr => {
+    tr.addEventListener('click', () => {
+      const city = tr.dataset.cityRow;
+      selectLocation(city, null);
+      switchTab('mapa');
+    });
+  });
+}
+
+/* ========================================================================== */
 /*                              SEARCH AUTOCOMPLETE                           */
 /* ========================================================================== */
 
@@ -710,10 +1020,7 @@ function setupSearch() {
       .filter(m => !q || normalize(m.municipio).includes(q))
       .slice(0, 12);
 
-    if (!list.length) {
-      dropMun.hidden = true;
-      return;
-    }
+    if (!list.length) { dropMun.hidden = true; return; }
 
     dropMun.innerHTML = list.map(m => {
       const cls = m.clientesSemLuz === 0 ? 'is-ok' : m.pctInterrompidos < 1 ? 'is-warn' : 'is-crit';
@@ -721,7 +1028,7 @@ function setupSearch() {
         <button class="ac-item" data-mun="${escapeHtml(m.municipio)}">
           <span class="ac-main">
             <span class="ac-name">${escapeHtml(m.municipio)}</span>
-            <span class="ac-sub">${fmtInt(m.totalOcorrencias)} ocorrências • ${fmtInt(m.equipesAtivas)} equipes</span>
+            <span class="ac-sub">${fmtInt(m.totalOcorrencias)} ocorr. • ${fmtInt(m.equipesAtivas)} equipes • ${escapeHtml(m.regionName || '')}</span>
           </span>
           <span class="ac-badge ${cls}">${fmtInt(m.clientesSemLuz)} sem luz</span>
         </button>`;
@@ -744,10 +1051,7 @@ function setupSearch() {
       .filter(b => (!mNorm || normalize(b.municipio) === mNorm) && (!q || normalize(b.bairro).includes(q) || normalize(b.municipio).includes(q)))
       .slice(0, 14);
 
-    if (!list.length) {
-      dropBai.hidden = true;
-      return;
-    }
+    if (!list.length) { dropBai.hidden = true; return; }
 
     dropBai.innerHTML = list.map(b => {
       const cls = b.afetados === 0 ? 'is-ok' : b.afetados < 50 ? 'is-warn' : 'is-crit';
@@ -773,30 +1077,22 @@ function setupSearch() {
   inputMun.addEventListener('focus', () => showMunSuggestions(inputMun.value));
   inputMun.addEventListener('input', () => showMunSuggestions(inputMun.value));
   inputMun.addEventListener('keydown', e => {
-    if (e.key === 'Enter') {
-      const first = dropMun.querySelector('.ac-item');
-      if (first) first.click();
-    }
+    if (e.key === 'Enter') { const first = dropMun.querySelector('.ac-item'); if (first) first.click(); }
   });
   $('btn-search-municipio').addEventListener('click', () => {
     const first = dropMun.querySelector('.ac-item');
-    if (first) first.click();
-    else showMunSuggestions(inputMun.value);
+    if (first) first.click(); else showMunSuggestions(inputMun.value);
   });
   $('btn-clear-municipio').addEventListener('click', () => selectLocation(null, null));
 
   inputBai.addEventListener('focus', () => showBairroSuggestions(inputBai.value));
   inputBai.addEventListener('input', () => showBairroSuggestions(inputBai.value));
   inputBai.addEventListener('keydown', e => {
-    if (e.key === 'Enter') {
-      const first = dropBai.querySelector('.ac-item');
-      if (first) first.click();
-    }
+    if (e.key === 'Enter') { const first = dropBai.querySelector('.ac-item'); if (first) first.click(); }
   });
   $('btn-search-bairro').addEventListener('click', () => {
     const first = dropBai.querySelector('.ac-item');
-    if (first) first.click();
-    else showBairroSuggestions(inputBai.value);
+    if (first) first.click(); else showBairroSuggestions(inputBai.value);
   });
   $('btn-clear-bairro').addEventListener('click', () => selectLocation(state.selectedMunicipio, null));
 
@@ -847,17 +1143,11 @@ function initMap() {
     zoomControl: false
   });
   L.control.zoom({ position: 'bottomleft' }).addTo(state.map);
-  updateMapBaseTiles();
-  loadMunicipiosGeo();
-}
-
-function updateMapBaseTiles() {
-  if (!state.map) return;
-  if (state.baseTiles) return;
   state.baseTiles = L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
     attribution: '&copy; OpenStreetMap | Dados: Enel RJ',
     maxZoom: 19
   }).addTo(state.map);
+  loadMunicipiosGeo();
 }
 
 async function loadMunicipiosGeo() {
@@ -871,7 +1161,7 @@ async function loadMunicipiosGeo() {
 
 function renderMunicipiosOnMap() {
   if (!state.map || !state.municipiosGeo || !state.snapshot) return;
-  if (state.bairrosLayer) return; // Currently drilled into a municipality
+  if (state.bairrosLayer) return;
 
   if (state.municipiosLayer) {
     state.map.removeLayer(state.municipiosLayer);
@@ -890,11 +1180,10 @@ function renderMunicipiosOnMap() {
       const p = feature.properties || {};
       const m = byIbge.get(String(p.CD_MUN)) || byNorm.get(normalize(p.NM_MUN));
       const pct = m?.pctInterrompidos || 0;
-      const isDark = document.documentElement.getAttribute('data-theme') === 'dark';
       return {
         fillColor: colorForPct(pct),
         fillOpacity: pct > 0 ? 0.62 : 0.25,
-        color: isDark ? '#334155' : '#475569',
+        color: '#475569',
         weight: 1.1
       };
     },
@@ -909,14 +1198,14 @@ function renderMunicipiosOnMap() {
           <span class="tt-k">% Interrompidos:</span><span class="tt-v">${fmtPct(m?.pctInterrompidos || 0)}</span>
           <span class="tt-k">Ocorrências:</span><span class="tt-v">${fmtInt(m?.totalOcorrencias || 0)}</span>
           <span class="tt-k">Equipes ativas:</span><span class="tt-v">${fmtInt(m?.equipesAtivas || 0)}</span>
+          <span class="tt-k">Críticas ≥6h:</span><span class="tt-v">${fmtInt(m?.criticas6h || 0)}</span>
+          <span class="tt-k">CHI:</span><span class="tt-v">${fmtInt(Math.round(m?.chiTotal || 0))}</span>
         </div>`;
 
       layer.bindTooltip(html, { className: 'enel-tooltip', sticky: true });
       layer.on('mouseover', () => layer.setStyle({ weight: 2.5, fillOpacity: 0.8 }));
       layer.on('mouseout', () => state.municipiosLayer?.resetStyle(layer));
-      layer.on('click', () => {
-        if (m) selectLocation(m.municipio, null);
-      });
+      layer.on('click', () => { if (m) selectLocation(m.municipio, null); });
     }
   }).addTo(state.map);
 }
@@ -935,16 +1224,9 @@ async function drillIntoMunicipioOnMap(munObj) {
       state.bairrosCache.set(cdMun, bGeo);
     }
 
-    if (state.municipiosLayer) {
-      state.map.removeLayer(state.municipiosLayer);
-      state.municipiosLayer = null;
-    }
-    if (state.bairrosLayer) {
-      state.map.removeLayer(state.bairrosLayer);
-      state.bairrosLayer = null;
-    }
+    if (state.municipiosLayer) { state.map.removeLayer(state.municipiosLayer); state.municipiosLayer = null; }
+    if (state.bairrosLayer) { state.map.removeLayer(state.bairrosLayer); state.bairrosLayer = null; }
 
-    // Build neighborhood data lookup (by idRegiao AND normalized bairro name)
     const regById = new Map();
     for (const r of state.snapshot?.regioesGeo || []) {
       if (r.m === cdMun) regById.set(r.id, r);
@@ -952,9 +1234,7 @@ async function drillIntoMunicipioOnMap(munObj) {
     const mNorm = normalize(munObj.municipio);
     const baiByNorm = new Map();
     for (const b of state.snapshot?.bairros || []) {
-      if (normalize(b.municipio) === mNorm) {
-        baiByNorm.set(normalize(b.bairro), b);
-      }
+      if (normalize(b.municipio) === mNorm) baiByNorm.set(normalize(b.bairro), b);
     }
 
     state.bairrosLayer = L.geoJSON(bGeo, {
@@ -1010,10 +1290,7 @@ async function drillIntoMunicipioOnMap(munObj) {
 
 function resetMapToState() {
   if (!state.map) return;
-  if (state.bairrosLayer) {
-    state.map.removeLayer(state.bairrosLayer);
-    state.bairrosLayer = null;
-  }
+  if (state.bairrosLayer) { state.map.removeLayer(state.bairrosLayer); state.bairrosLayer = null; }
   $('btn-map-back').hidden = true;
   $('map-breadcrumb').textContent = 'Clique em um município para ver os bairros';
   renderMunicipiosOnMap();
@@ -1021,33 +1298,21 @@ function resetMapToState() {
 }
 
 function locateUserGps() {
-  if (!navigator.geolocation) {
-    showToast('Geolocalização não disponível neste navegador.');
-    return;
-  }
+  if (!navigator.geolocation) { showToast('Geolocalização não disponível neste navegador.'); return; }
   showToast('Obtendo sua localização...');
   navigator.geolocation.getCurrentPosition(
     pos => {
       const { latitude, longitude } = pos.coords;
       if (state.gpsMarker) state.map.removeLayer(state.gpsMarker);
       state.gpsMarker = L.circleMarker([latitude, longitude], {
-        radius: 8,
-        fillColor: '#2563eb',
-        color: '#ffffff',
-        weight: 3,
-        fillOpacity: 1
+        radius: 8, fillColor: '#2563eb', color: '#ffffff', weight: 3, fillOpacity: 1
       }).addTo(state.map).bindTooltip('Você está aqui', { className: 'enel-tooltip' });
 
-      // Find nearest Enel RJ municipality center
-      let nearest = null;
-      let bestDist = Infinity;
+      let nearest = null, bestDist = Infinity;
       for (const m of state.snapshot?.municipalities || []) {
         if (!m.center) continue;
         const d = Math.hypot(m.center[0] - latitude, m.center[1] - longitude);
-        if (d < bestDist) {
-          bestDist = d;
-          nearest = m;
-        }
+        if (d < bestDist) { bestDist = d; nearest = m; }
       }
       if (nearest && bestDist < 0.8) {
         selectLocation(nearest.municipio, null);
@@ -1064,6 +1329,12 @@ function locateUserGps() {
 /*                           OCCURRENCES VIEW                                 */
 /* ========================================================================== */
 
+function syncQuickFilterButtons() {
+  document.querySelectorAll('#occ-quick-pills .qpill').forEach(b => {
+    b.classList.toggle('is-active', b.dataset.qfilter === state.occFilters.quick);
+  });
+}
+
 function getFilteredOccurrences() {
   let list = state.occurrences;
   if (state.selectedMunicipio) {
@@ -1074,7 +1345,7 @@ function getFilteredOccurrences() {
     const bNorm = normalize(state.selectedBairro);
     list = list.filter(o => normalize(o.b) === bNorm);
   }
-  const { q, type, bucket, sort } = state.occFilters;
+  const { q, type, bucket, quick, sort } = state.occFilters;
   if (q) {
     const qn = normalize(q);
     list = list.filter(o =>
@@ -1088,6 +1359,13 @@ function getFilteredOccurrences() {
   if (type === 'emergencial') list = list.filter(o => !isScheduled(o.tp));
   if (type === 'programada') list = list.filter(o => isScheduled(o.tp));
   if (bucket) list = list.filter(o => bucketForHours(o.d) === bucket);
+
+  if (quick === 'crit6h') list = list.filter(o => o.d >= 6);
+  else if (quick === 'crit24h') list = list.filter(o => o.d >= 24);
+  else if (quick === 'overdue') list = list.filter(o => o.ov === 1);
+  else if (quick === 'exec') list = list.filter(o => normalize(o.st).includes('execu'));
+  else if (quick === 'desl') list = list.filter(o => normalize(o.st).includes('desloc'));
+  else if (quick === 'prep') list = list.filter(o => normalize(o.st).includes('prepara'));
 
   const sorted = list.slice();
   if (sort === 'duracao') sorted.sort((a, b) => b.d - a.d || b.a - a.a);
@@ -1109,7 +1387,6 @@ function renderOccurrences() {
   $('occ-scope-subtitle').textContent = scopeTitle;
   $('top-bairros-scope').textContent = state.selectedMunicipio ? `(${state.selectedMunicipio})` : '(RJ)';
 
-  // Top cities chips
   const topCities = state.snapshot.municipalities.filter(m => m.clientesSemLuz > 0).slice(0, 8);
   $('top-cities-chips').innerHTML = topCities.map(m => `
     <button class="rank-chip" data-rank-mun="${escapeHtml(m.municipio)}">
@@ -1120,7 +1397,6 @@ function renderOccurrences() {
     btn.addEventListener('click', () => selectLocation(btn.dataset.rankMun, null));
   });
 
-  // Top bairros chips
   const mNorm = state.selectedMunicipio ? normalize(state.selectedMunicipio) : '';
   const topBairros = (state.snapshot.bairros || [])
     .filter(b => (!mNorm || normalize(b.municipio) === mNorm) && b.afetados > 0)
@@ -1136,9 +1412,8 @@ function renderOccurrences() {
     btn.addEventListener('click', () => selectLocation(btn.dataset.rankMun, btn.dataset.rankBai));
   });
 
-  // Filtered occurrences list
   const filtered = getFilteredOccurrences();
-  const hasFilter = Boolean(state.occFilters.q || state.occFilters.type || state.occFilters.bucket);
+  const hasFilter = Boolean(state.occFilters.q || state.occFilters.type || state.occFilters.bucket || state.occFilters.quick !== 'all');
   $('btn-clear-occ-filters').hidden = !hasFilter;
   $('occ-count-label').textContent = `Exibindo ${fmtInt(Math.min(filtered.length, state.occPageLimit))} de ${fmtInt(filtered.length)} ocorrências`;
 
@@ -1154,7 +1429,7 @@ function renderOccurrences() {
   container.innerHTML = slice.map(o => {
     const prog = isScheduled(o.tp);
     const stNorm = normalize(o.st);
-    const stCls = stNorm.includes('execu') ? 'pill-exec' : stNorm.includes('prepara') ? 'pill-prep' : 'pill-neutral';
+    const stCls = stNorm.includes('execu') ? 'pill-prog' : stNorm.includes('desloc') ? 'pill-exec' : stNorm.includes('prepara') ? 'pill-prep' : 'pill-neutral';
     return `
       <article class="occ-card ${prog ? 'is-prog' : ''}">
         <div class="occ-top">
@@ -1170,13 +1445,14 @@ function renderOccurrences() {
         <div class="occ-badges">
           <span class="pill ${prog ? 'pill-prog' : 'pill-emerg'}">${prog ? 'Programada' : 'Emergencial'}</span>
           <span class="pill ${stCls}">${escapeHtml(o.st)}</span>
+          ${o.ov ? '<span class="pill pill-emerg">⏰ ATRASADA</span>' : ''}
           <span class="pill pill-neutral">${escapeHtml(o.c)}</span>
         </div>
         <div class="occ-details">
           <div class="occ-kv"><span>Duração</span><strong>${fmtHours(o.d)}</strong></div>
-          <div class="occ-kv forecast"><span>Previsão retorno</span><strong>${escapeHtml(o.pr || 'Não informada')}</strong></div>
+          <div class="occ-kv forecast"><span>Previsão retorno</span><strong style="${o.ov ? 'color:var(--danger)' : ''}">${escapeHtml(o.pr || 'Não informada')}</strong></div>
           <div class="occ-kv"><span>Início</span><strong>${fmtDateTimeBR(o.dt)}</strong></div>
-          <div class="occ-kv"><span>Nº Ocorrência</span><button class="occ-proto-btn" data-copy="${escapeHtml(o.n)}" title="Copiar número">${escapeHtml(o.n)}</button></div>
+          <div class="occ-kv"><span>Protocolo / CHI</span><button class="occ-proto-btn" data-copy="${escapeHtml(o.n)}" title="Copiar número">${escapeHtml(o.n)}</button> <span class="muted" style="display:inline">(${fmtInt(Math.round(o.chi || 0))} CHI)</span></div>
         </div>
       </article>`;
   }).join('');
@@ -1217,18 +1493,16 @@ function renderCharts() {
 
   const clientsArr = pts.map(p => Number(p.ci) || 0);
   const occArr = pts.map(p => Number(p.oc) || 0);
-  const peakClients = Math.max(0, ...clientsArr);
-  const avgClients = Math.round(clientsArr.reduce((a, b) => a + b, 0) / Math.max(1, clientsArr.length));
-  const peakOcc = Math.max(0, ...occArr);
+  const eqArr = pts.map(p => Number(p.eq) || 0);
 
-  $('hist-peak-clients').textContent = fmtInt(peakClients);
-  $('hist-avg-clients').textContent = fmtInt(avgClients);
-  $('hist-peak-occ').textContent = fmtInt(peakOcc);
+  $('hist-peak-clients').textContent = fmtInt(Math.max(0, ...clientsArr));
+  $('hist-avg-clients').textContent = fmtInt(Math.round(clientsArr.reduce((a, b) => a + b, 0) / Math.max(1, clientsArr.length)));
+  $('hist-peak-occ').textContent = fmtInt(Math.max(0, ...occArr));
   $('hist-points-count').textContent = fmtInt(pts.length);
 
   $('chart-timeline-note').textContent = pts.length < 3
-    ? 'As coletas automáticas a cada 5 minutos estão começando agora — conforme o tempo passar, a linha de evolução ficará cada vez mais detalhada.'
-    : `Exibindo ${pts.length} registros persistidos no período selecionado (${state.historyRange}).`;
+    ? 'As coletas automáticas a cada 5 minutos estão acumulando histórico contínuo — a linha ficará mais granular a cada ciclo.'
+    : `Exibindo ${pts.length} registros persistidos no período selecionado (${state.historyRange}). Clique na legenda para ligar/desligar séries.`;
 
   const labels = pts.map(p => {
     const d = new Date(p.t);
@@ -1260,6 +1534,15 @@ function renderCharts() {
           borderColor: '#2563eb',
           backgroundColor: 'transparent',
           borderDash: [5, 4],
+          tension: 0.3,
+          pointRadius: pts.length < 20 ? 3 : 0,
+          yAxisID: 'y1'
+        },
+        {
+          label: 'Equipes em campo',
+          data: eqArr,
+          borderColor: '#16a34a',
+          backgroundColor: 'transparent',
           tension: 0.3,
           pointRadius: pts.length < 20 ? 3 : 0,
           yAxisID: 'y1'
@@ -1305,28 +1588,72 @@ function renderCharts() {
     }
   });
 
-  // Causes & Status breakdown
+  // Macro-Regions chart
+  const regs = state.snapshot.regions || [];
+  if (state.chartRegions) state.chartRegions.destroy();
+  state.chartRegions = new Chart($('chart-regions'), {
+    type: 'bar',
+    data: {
+      labels: regs.map(r => r.name),
+      datasets: [{
+        label: 'Clientes sem luz',
+        data: regs.map(r => r.clientesSemLuz),
+        backgroundColor: regs.map(r => colorForPct(r.pctInterrompidos)),
+        borderRadius: 6
+      }]
+    },
+    options: {
+      indexAxis: 'y',
+      responsive: true,
+      maintainAspectRatio: false,
+      plugins: { legend: { display: false } },
+      scales: {
+        x: { beginAtZero: true, ticks: { color: tickColor }, grid: { color: gridColor } },
+        y: { ticks: { color: tickColor, font: { size: 11 } }, grid: { display: false } }
+      }
+    }
+  });
+
+  // Causes, Status & Forecast compliance 3-col breakdown
   const causes = (state.snapshot.causes || []).slice(0, 5);
   const statuses = (state.snapshot.statuses || []).slice(0, 5);
   const maxCause = Math.max(1, ...causes.map(c => c.afetados));
   const maxStatus = Math.max(1, ...statuses.map(s => s.ocorrencias));
+  const prev = state.snapshot.summary.previsoes || {};
+  const noPrazo = Math.max(0, (prev.comPrevisao || 0) - (prev.atrasadas || 0));
+  const maxPrev = Math.max(1, noPrazo, prev.atrasadas || 0, prev.semPrevisao || 0);
 
   $('causes-status-breakdown').innerHTML = `
     <div>
-      <div class="bd-group-title">Principais Causas (Clientes Afetados)</div>
+      <div class="bd-group-title">Principais Causas (Afetados)</div>
       ${causes.map(c => `
         <div class="bd-row">
-          <div class="bd-row-head"><span>${escapeHtml(c.causa)}</span><strong>${fmtInt(c.afetados)} (${fmtInt(c.ocorrencias)} ocorr.)</strong></div>
+          <div class="bd-row-head"><span>${escapeHtml(c.causa)}</span><strong>${fmtInt(c.afetados)} (${fmtInt(c.ocorrencias)})</strong></div>
           <div class="bd-bar"><div class="bd-fill" style="width:${Math.max(4, Math.round((c.afetados / maxCause) * 100))}%;background:#dc2626"></div></div>
         </div>`).join('')}
     </div>
     <div>
-      <div class="bd-group-title">Status do Atendimento (Ocorrências)</div>
+      <div class="bd-group-title">Status de Campo (Ocorrências)</div>
       ${statuses.map(s => `
         <div class="bd-row">
           <div class="bd-row-head"><span>${escapeHtml(s.status)}</span><strong>${fmtInt(s.ocorrencias)} (${fmtInt(s.afetados)} cli.)</strong></div>
           <div class="bd-bar"><div class="bd-fill" style="width:${Math.max(4, Math.round((s.ocorrencias / maxStatus) * 100))}%;background:#2563eb"></div></div>
         </div>`).join('')}
+    </div>
+    <div>
+      <div class="bd-group-title">Cumprimento de Previsões</div>
+      <div class="bd-row">
+        <div class="bd-row-head"><span>No prazo oficial</span><strong>${fmtInt(noPrazo)}</strong></div>
+        <div class="bd-bar"><div class="bd-fill" style="width:${Math.max(4, Math.round((noPrazo / maxPrev) * 100))}%;background:#16a34a"></div></div>
+      </div>
+      <div class="bd-row">
+        <div class="bd-row-head"><span>Previsão vencida / atrasada</span><strong>${fmtInt(prev.atrasadas || 0)}</strong></div>
+        <div class="bd-bar"><div class="bd-fill" style="width:${Math.max(4, Math.round(((prev.atrasadas || 0) / maxPrev) * 100))}%;background:#dc2626"></div></div>
+      </div>
+      <div class="bd-row">
+        <div class="bd-row-head"><span>Sem previsão informada</span><strong>${fmtInt(prev.semPrevisao || 0)}</strong></div>
+        <div class="bd-bar"><div class="bd-fill" style="width:${Math.max(4, Math.round(((prev.semPrevisao || 0) / maxPrev) * 100))}%;background:#64748b"></div></div>
+      </div>
     </div>`;
 }
 
@@ -1335,11 +1662,7 @@ function renderCharts() {
 /* ========================================================================== */
 
 async function loadDiary() {
-  try {
-    state.diary = JSON.parse(localStorage.getItem(LS.diary) || '[]');
-  } catch {
-    state.diary = [];
-  }
+  try { state.diary = JSON.parse(localStorage.getItem(LS.diary) || '[]'); } catch { state.diary = []; }
   if (state.mode === 'local-sqlite') {
     try {
       const res = await fetchJsonWithTimeout('./api/diary', 4000);
@@ -1407,11 +1730,9 @@ function renderDiary() {
     if (!$('diary-active-notes').value) $('diary-active-notes').value = active.notes || '';
   }
 
-  // 30-day stats
   const cutoff30d = Date.now() - 30 * 24 * 3600 * 1000;
   const recent = state.diary.filter(e => Date.parse(e.started_at) >= cutoff30d);
-  let totalMs = 0;
-  let longestMs = 0;
+  let totalMs = 0, longestMs = 0;
   for (const e of recent) {
     const start = Date.parse(e.started_at);
     const end = e.ended_at ? Date.parse(e.ended_at) : Date.now();
@@ -1438,9 +1759,7 @@ function renderDiary() {
       <div class="diary-entry">
         <div>
           <div class="diary-entry-title">${escapeHtml(e.municipio)}${e.bairro ? ` — ${escapeHtml(e.bairro)}` : ''}</div>
-          <div class="diary-entry-sub">
-            Início: ${fmtDateTimeBR(e.started_at)} • Retorno: ${e.ended_at ? fmtDateTimeBR(e.ended_at) : 'Sem energia'}
-          </div>
+          <div class="diary-entry-sub">Início: ${fmtDateTimeBR(e.started_at)} • Retorno: ${e.ended_at ? fmtDateTimeBR(e.ended_at) : 'Sem energia'}</div>
           <div class="diary-entry-sub">
             ${e.protocol ? `Protocolo: <strong>${escapeHtml(e.protocol)}</strong> • ` : ''}
             ${e.enel_occurrence_num ? `Enel #${escapeHtml(e.enel_occurrence_num)} (${fmtInt(e.enel_affected)} afetados • ${escapeHtml(e.enel_cause)})` : 'Sem ocorrência Enel vinculada'}
@@ -1481,8 +1800,9 @@ function switchTab(tab) {
     p.classList.toggle('is-active', p.id === `panel-${tab}`);
   });
   switchMobileTab(tab);
-  if (tab === 'mapa' && state.map) setTimeout(() => state.map.invalidateSize(), 60);
+  if (tab === 'mapa' && state.map) setTimeout(() => state.map.invalidateSize(), 80);
   if (tab === 'historico') renderCharts();
+  if (tab === 'cidades') renderRegionsAndCities();
 }
 
 function switchMobileTab(tab) {
@@ -1496,12 +1816,15 @@ function switchMobileTab(tab) {
   });
   if (tab === 'mapa' && state.map) setTimeout(() => state.map.invalidateSize(), 80);
   if (tab === 'historico') renderCharts();
+  if (tab === 'cidades') renderRegionsAndCities();
 }
 
 function renderAll() {
+  renderInmetBanner();
   renderScopeHeader();
   renderFavorites();
   renderKpis();
+  renderRegionsAndCities();
   renderOccurrences();
   renderDiary();
   if (state.selectedMunicipio) {
@@ -1513,12 +1836,10 @@ function renderAll() {
 }
 
 function bindEvents() {
-  // Desktop tabs
   document.querySelectorAll('.tab-btn').forEach(btn => {
     btn.addEventListener('click', () => switchTab(btn.dataset.tab));
   });
 
-  // Mobile bottom nav
   document.querySelectorAll('.mnav-btn').forEach(btn => {
     btn.addEventListener('click', () => {
       const target = btn.dataset.mobileTab;
@@ -1531,6 +1852,8 @@ function bindEvents() {
     });
   });
 
+  $('btn-inmet-details').addEventListener('click', () => switchTab('cidades'));
+
   $('btn-theme').addEventListener('click', () => {
     const curr = document.documentElement.getAttribute('data-theme');
     applyTheme(curr === 'dark' ? 'light' : 'dark');
@@ -1539,10 +1862,7 @@ function bindEvents() {
   $('btn-refresh').addEventListener('click', () => loadData(true));
 
   $('btn-notify').addEventListener('click', async () => {
-    if (!('Notification' in window)) {
-      showToast('Seu navegador não suporta notificações.');
-      return;
-    }
+    if (!('Notification' in window)) { showToast('Seu navegador não suporta notificações.'); return; }
     if (state.notifyEnabled) {
       state.notifyEnabled = false;
       localStorage.setItem(LS.notify, '0');
@@ -1566,25 +1886,77 @@ function bindEvents() {
   $('btn-map-back').addEventListener('click', () => selectLocation(null, null));
   $('btn-map-gps').addEventListener('click', locateUserGps);
 
-  // Occurrence filters
+  // Operational Intelligence quick jump buttons
+  $('btn-intel-crit6').addEventListener('click', () => {
+    state.occFilters.quick = 'crit6h';
+    state.occFilters.bucket = '';
+    $('occ-filter-bucket').value = '';
+    syncQuickFilterButtons();
+    switchTab('ocorrencias');
+    renderOccurrences();
+  });
+  $('btn-intel-overdue').addEventListener('click', () => {
+    state.occFilters.quick = 'overdue';
+    state.occFilters.bucket = '';
+    $('occ-filter-bucket').value = '';
+    syncQuickFilterButtons();
+    switchTab('ocorrencias');
+    renderOccurrences();
+  });
+  document.querySelectorAll('[data-pipe-status]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const s = btn.dataset.pipeStatus;
+      state.occFilters.quick = s.includes('execu') ? 'exec' : s.includes('desloc') ? 'desl' : 'prep';
+      syncQuickFilterButtons();
+      switchTab('ocorrencias');
+      renderOccurrences();
+    });
+  });
+
+  // Regions & 66 Cities filters
+  $('cities-filter-q').addEventListener('input', e => { state.citiesFilters.q = e.target.value; renderRegionsAndCities(); });
+  $('cities-filter-region').addEventListener('change', e => { state.citiesFilters.region = e.target.value; renderRegionsAndCities(); });
+  $('cities-sort').addEventListener('change', e => { state.citiesFilters.sort = e.target.value; renderRegionsAndCities(); });
+  $('cities-only-affected').addEventListener('change', e => { state.citiesFilters.onlyAffected = e.target.checked; renderRegionsAndCities(); });
+  $('btn-clear-region-filter').addEventListener('click', () => { state.citiesFilters.region = ''; renderRegionsAndCities(); });
+  $('btn-export-cities').addEventListener('click', () => {
+    const rows = (state.snapshot?.municipalities || []).map(m => [
+      m.municipio, m.regionName, m.clientesTotais, m.clientesSemLuz, m.pctInterrompidos,
+      m.totalOcorrencias, m.emergenciais, m.programadas, m.equipesAtivas, m.equipesTotal,
+      m.clientesPorEquipe, m.criticas6h, m.atrasadas, m.avgDuracaoH, m.chiTotal, m.topBairro
+    ]);
+    downloadCsv(`enel-rj-66-municipios-${new Date().toISOString().slice(0, 10)}.csv`,
+      ['Municipio', 'Regiao', 'Clientes_Ativos', 'Sem_Luz', 'Pct_Interrompidos', 'Ocorrencias', 'Emergenciais', 'Programadas', 'Equipes_Ativas', 'Equipes_Total', 'Clientes_Por_Equipe', 'Criticas_6h', 'Atrasadas', 'Duracao_Media_h', 'CHI', 'Bairro_Mais_Afetado'], rows);
+  });
+
+  // Occurrences filters
+  document.querySelectorAll('#occ-quick-pills .qpill').forEach(btn => {
+    btn.addEventListener('click', () => {
+      state.occFilters.quick = btn.dataset.qfilter;
+      state.occPageLimit = 60;
+      syncQuickFilterButtons();
+      renderOccurrences();
+    });
+  });
   $('occ-filter-q').addEventListener('input', e => { state.occFilters.q = e.target.value; state.occPageLimit = 60; renderOccurrences(); });
   $('occ-filter-type').addEventListener('change', e => { state.occFilters.type = e.target.value; state.occPageLimit = 60; renderOccurrences(); });
   $('occ-filter-bucket').addEventListener('change', e => { state.occFilters.bucket = e.target.value; state.occPageLimit = 60; renderOccurrences(); });
   $('occ-sort').addEventListener('change', e => { state.occFilters.sort = e.target.value; renderOccurrences(); });
   $('btn-clear-occ-filters').addEventListener('click', () => {
-    state.occFilters = { q: '', type: '', bucket: '', sort: 'afetados' };
+    state.occFilters = { q: '', type: '', bucket: '', quick: 'all', sort: 'afetados' };
     $('occ-filter-q').value = '';
     $('occ-filter-type').value = '';
     $('occ-filter-bucket').value = '';
     $('occ-sort').value = 'afetados';
+    syncQuickFilterButtons();
     renderOccurrences();
   });
   $('btn-occ-more').addEventListener('click', () => { state.occPageLimit += 60; renderOccurrences(); });
 
   $('btn-export-occ').addEventListener('click', () => {
-    const rows = getFilteredOccurrences().map(o => [o.n, o.m, o.b, o.a, o.d, o.fx, o.dt, o.pr, o.c, o.tp, o.st, o.chi]);
+    const rows = getFilteredOccurrences().map(o => [o.n, o.m, o.b, o.a, o.d, o.fx, o.dt, o.pr, o.ov ? 'ATRASADA' : 'OK', o.c, o.tp, o.st, o.chi]);
     downloadCsv(`enel-rj-ocorrencias-${new Date().toISOString().slice(0, 10)}.csv`,
-      ['Ocorrencia', 'Municipio', 'Bairro', 'Afetados', 'Duracao_h', 'Faixa', 'Inicio', 'Previsao', 'Causa', 'Tipo', 'Status', 'CHI'], rows);
+      ['Ocorrencia', 'Municipio', 'Bairro', 'Afetados', 'Duracao_h', 'Faixa', 'Inicio', 'Previsao', 'Prazo', 'Causa', 'Tipo', 'Status', 'CHI'], rows);
   });
 
   // History range pills
@@ -1699,7 +2071,6 @@ function bindEvents() {
     e.target.value = '';
   });
 
-  // Live 1-second ticker for countdown & active outage stopwatch
   setInterval(() => {
     const remain = Math.max(0, state.nextRefreshAt - Date.now());
     const m = Math.floor(remain / 60000);
@@ -1717,7 +2088,6 @@ function bindEvents() {
     }
   }, 1000);
 
-  // Refresh immediately if user wakes phone after > 4 min
   document.addEventListener('visibilitychange', () => {
     if (!document.hidden && state.nextRefreshAt <= Date.now() + 30000) {
       loadData(false);
@@ -1740,9 +2110,8 @@ async function bootstrap() {
   await Promise.all([loadFavorites(), loadDiary()]);
   await loadData(false);
 
-  // Hash shortcut support from PWA shortcuts (#mapa, #diario, #ocorrencias, #historico)
   const hash = location.hash.replace('#', '');
-  if (['mapa', 'ocorrencias', 'historico', 'diario'].includes(hash)) {
+  if (['mapa', 'cidades', 'ocorrencias', 'historico', 'diario'].includes(hash)) {
     switchTab(hash);
   }
 }

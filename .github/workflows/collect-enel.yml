@@ -2,7 +2,8 @@ name: Coletar Dados Enel RJ (5 min)
 
 on:
   schedule:
-    - cron: '*/5 * * * *'
+    # Offset minutes avoid GitHub Actions :00/:05 peak throttling
+    - cron: '2,7,12,17,22,27,32,37,42,47,52,57 * * * *'
   workflow_dispatch:
 
 permissions:
@@ -36,7 +37,7 @@ jobs:
             cp -f public/data/*.json data-out/ 2>/dev/null || true
           fi
 
-      - name: Collect live Enel RJ snapshot
+      - name: Collect live Enel RJ + INMET + Open-Meteo snapshot
         env:
           ENEL_DATA_DIR: ./data-out
         run: node scripts/collect.mjs

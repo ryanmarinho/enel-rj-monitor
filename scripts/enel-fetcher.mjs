@@ -7,6 +7,7 @@ const ROOT = path.resolve(__dirname, '..');
 
 const ENEL_SERVLET = 'https://www.enel.com.br/bin/enel/servlet/ocorrencias';
 const ENEL_MAP_PAGE = 'https://www.enel.com.br/pt/Informativos/mapa-falta-de-luz.html';
+const INMET_ALERTS_URL = 'https://apiprevmet3.inmet.gov.br/avisos/ativos';
 
 const HEADERS_JSON = {
   'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
@@ -22,6 +23,91 @@ const HEADERS_HTML = {
   'Accept-Language': 'pt-BR,pt;q=0.9,en;q=0.8'
 };
 
+// Official 7 RJ macro-regions served by Enel RJ with reference weather coordinates
+export const RJ_REGIONS = [
+  {
+    id: 'metropolitana-leste',
+    name: 'Metropolitana Leste',
+    refCity: 'Niterói / Maricá',
+    lat: -22.90,
+    lon: -42.98,
+    cities: [
+      'Niterói', 'São Gonçalo', 'Maricá', 'Itaboraí', 'Magé', 'Guapimirim',
+      'Tanguá', 'Rio Bonito', 'Duque de Caxias'
+    ]
+  },
+  {
+    id: 'regiao-dos-lagos',
+    name: 'Região dos Lagos',
+    refCity: 'Cabo Frio / Araruama',
+    lat: -22.88,
+    lon: -42.15,
+    cities: [
+      'Araruama', 'Armação dos Búzios', 'Arraial do Cabo', 'Cabo Frio',
+      'Casimiro de Abreu', 'Iguaba Grande', 'Rio das Ostras',
+      'São Pedro da Aldeia', 'Saquarema', 'Silva Jardim'
+    ]
+  },
+  {
+    id: 'costa-verde',
+    name: 'Costa Verde',
+    refCity: 'Angra dos Reis / Paraty',
+    lat: -23.01,
+    lon: -44.32,
+    cities: ['Angra dos Reis', 'Paraty', 'Mangaratiba']
+  },
+  {
+    id: 'regiao-serrana',
+    name: 'Região Serrana',
+    refCity: 'Petrópolis / Teresópolis',
+    lat: -22.45,
+    lon: -42.97,
+    cities: [
+      'Petrópolis', 'Teresópolis', 'Nova Friburgo', 'Cachoeiras de Macacu',
+      'Bom Jardim', 'Cantagalo', 'Carmo', 'Cordeiro', 'Duas Barras',
+      'Macuco', 'Santa Maria Madalena', 'São José do Vale do Rio Preto',
+      'São Sebastião do Alto', 'Sumidouro', 'Trajano de Moraes'
+    ]
+  },
+  {
+    id: 'norte-fluminense',
+    name: 'Norte Fluminense',
+    refCity: 'Campos / Macaé',
+    lat: -21.95,
+    lon: -41.55,
+    cities: [
+      'Campos dos Goytacazes', 'Macaé', 'São João da Barra',
+      'São Francisco de Itabapoana', 'Quissamã', 'Carapebus',
+      'Conceição de Macabu', 'São Fidélis', 'Cardoso Moreira'
+    ]
+  },
+  {
+    id: 'noroeste-fluminense',
+    name: 'Noroeste Fluminense',
+    refCity: 'Itaperuna / Pádua',
+    lat: -21.21,
+    lon: -41.89,
+    cities: [
+      'Itaperuna', 'Santo Antônio de Pádua', 'Miracema',
+      'Bom Jesus do Itabapoana', 'Itaocara', 'Cambuci', 'Porciúncula',
+      'Natividade', 'Varre-Sai', 'Laje do Muriaé', 'Aperibé', 'Italva',
+      'São José de Ubá'
+    ]
+  },
+  {
+    id: 'medio-paraiba',
+    name: 'Centro-Sul e Médio Paraíba',
+    refCity: 'Resende / Três Rios',
+    lat: -22.45,
+    lon: -44.05,
+    cities: [
+      'Resende', 'Itatiaia', 'Porto Real', 'Paraíba do Sul', 'Três Rios',
+      'Areal', 'Comendador Levy Gasparian', 'Sapucaia', 'Paty do Alferes',
+      'Bocaina de Minas'
+    ]
+  }
+];
+
 export function normalizeName(str) {
   return String(str || '')
     .normalize('NFD')
@@ -29,6 +115,18 @@ export function normalizeName(str) {
     .replace(/[^a-z0-9]+/gi, ' ')
     .trim()
     .toLowerCase();
+}
+
+const REGION_BY_CITY_NORM = new Map();
+for (const reg of RJ_REGIONS) {
+  for (const city of reg.cities) {
+    REGION_BY_CITY_NORM.set(normalizeName(city), reg.id);
+  }
+}
+
+export function getRegionForMunicipio(municipio) {
+  const id = REGION_BY_CITY_NORM.get(normalizeName(municipio));
+  return RJ_REGIONS.find(r => r.id === id) || RJ_REGIONS[0];
 }
 
 function decodeHtmlEntities(str) {
@@ -60,6 +158,39 @@ function bucketForHours(hours) {
 function isScheduledType(tipo) {
   const t = normalizeName(tipo);
   return t.includes('programad') && !t.includes('nao programad');
+}
+
+// Parse "DD/MM/YYYY HH:mm:ss" (Brasilia UTC-3) into epoch ms
+export function parseBrDateTimeMs(str) {
+  const m = String(str || '').trim().match(/^(\d{2})\/(\d{2})\/(\d{4})\s+(\d{2}):(\d{2})(?::(\d{2}))?$/);
+  if (!m) return null;
+  const [, dd, mm, yyyy, hh, min, sec = '00'] = m;
+  const iso = `${yyyy}-${mm}-${dd}T${hh}:${min}:${sec}-03:00`;
+  const ts = Date.parse(iso);
+  return Number.isFinite(ts) ? ts : null;
+}
+
+function wmoWeatherLabel(code) {
+  const c = Number(code);
+  if (c === 0) return 'Céu limpo';
+  if (c === 1 || c === 2) return 'Parcialmente nublado';
+  if (c === 3) return 'Nublado';
+  if (c === 45 || c === 48) return 'Neblina';
+  if (c >= 51 && c <= 57) return 'Garoa';
+  if (c >= 61 && c <= 63) return 'Chuva';
+  if (c === 65 || c === 67) return 'Chuva forte';
+  if (c >= 80 && c <= 81) return 'Pancadas de chuva';
+  if (c === 82) return 'Pancadas fortes';
+  if (c >= 95) return 'Tempestade com raios';
+  return 'Instável';
+}
+
+function computeWeatherRisk(rainMm, gustKmh, code, maxRainProb6h, maxGust6h, hasInmetAlert) {
+  const c = Number(code) || 0;
+  if (c >= 95 || rainMm >= 10 || gustKmh >= 60 || maxGust6h >= 65) return 'critico';
+  if (hasInmetAlert || rainMm >= 3 || gustKmh >= 40 || maxGust6h >= 48 || (maxRainProb6h >= 75 && c >= 61)) return 'alto';
+  if (rainMm > 0.2 || gustKmh >= 28 || maxRainProb6h >= 55) return 'moderado';
+  return 'baixo';
 }
 
 async function fetchWithRetry(url, options, retries = 2, timeoutMs = 15000) {
@@ -98,6 +229,115 @@ async function fetchMapPageData() {
   } catch (err) {
     console.warn('[enel-fetcher] Warning: failed to fetch mapa-falta-de-luz.html:', err.message);
     return null;
+  }
+}
+
+async function fetchInmetAlerts() {
+  try {
+    const res = await fetchWithRetry(INMET_ALERTS_URL, { headers: HEADERS_JSON }, 1, 10000);
+    if (!res) return { rjAlerts: [], nationalCount: 0, fetchedAt: new Date().toISOString() };
+    const data = await res.json();
+    const combined = [...(Array.isArray(data?.hoje) ? data.hoje : []), ...(Array.isArray(data?.futuro) ? data.futuro : [])];
+    const seen = new Set();
+    const rjAlerts = [];
+    let nationalCount = 0;
+
+    for (const a of combined) {
+      const key = `${a.id_aviso || a.id}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      nationalCount++;
+
+      const estados = String(a.estados || '');
+      if (/rio de janeiro|\bRJ\b/i.test(estados)) {
+        // Parse RJ cities from "Angra dos Reis - RJ (3300100),..."
+        const munRaw = String(a.municipios || '');
+        const rjCities = munRaw
+          .split(',')
+          .map(s => s.trim())
+          .filter(s => /- RJ\b/i.test(s))
+          .map(s => s.replace(/\s*-\s*RJ\s*\(\d+\)\s*$/i, '').trim())
+          .filter(Boolean);
+
+        rjAlerts.push({
+          id: String(a.id_aviso || a.id),
+          descricao: String(a.descricao || 'Alerta Meteorológico'),
+          severidade: String(a.severidade || 'Atenção'),
+          cor: String(a.aviso_cor || '#facc15'),
+          inicio: `${String(a.data_inicio || '').slice(0, 10)} ${a.hora_inicio || ''}`.trim(),
+          fim: `${String(a.data_fim || '').slice(0, 10)} ${a.hora_fim || ''}`.trim(),
+          riscos: Array.isArray(a.riscos) ? a.riscos.slice(0, 2) : [],
+          instrucoes: Array.isArray(a.instrucoes) ? a.instrucoes.slice(0, 2) : [],
+          municipiosCount: rjCities.length,
+          municipiosSample: rjCities.slice(0, 12)
+        });
+      }
+    }
+    return { rjAlerts, nationalCount, fetchedAt: new Date().toISOString() };
+  } catch (err) {
+    console.warn('[enel-fetcher] Warning: failed to fetch INMET alerts:', err.message);
+    return { rjAlerts: [], nationalCount: 0, fetchedAt: null };
+  }
+}
+
+async function fetchRegionalWeather() {
+  try {
+    const lats = RJ_REGIONS.map(r => r.lat).join(',');
+    const lons = RJ_REGIONS.map(r => r.lon).join(',');
+    const url =
+      `https://api.open-meteo.com/v1/forecast?latitude=${lats}&longitude=${lons}` +
+      `&current=temperature_2m,relative_humidity_2m,precipitation,rain,weather_code,wind_speed_10m,wind_gusts_10m` +
+      `&hourly=precipitation_probability,precipitation,wind_gusts_10m&forecast_days=1&timezone=America/Sao_Paulo`;
+
+    const res = await fetchWithRetry(url, { headers: { Accept: 'application/json' } }, 1, 10000);
+    if (!res) return new Map();
+    const raw = await res.json();
+    const list = Array.isArray(raw) ? raw : [raw];
+    const byRegion = new Map();
+
+    const nowHourStr = new Date().toLocaleString('sv-SE', { timeZone: 'America/Sao_Paulo' }).slice(0, 13).replace(' ', 'T');
+
+    list.forEach((loc, idx) => {
+      const reg = RJ_REGIONS[idx];
+      if (!reg || !loc?.current) return;
+      const cur = loc.current;
+      const times = loc.hourly?.time || [];
+      const probs = loc.hourly?.precipitation_probability || [];
+      const gusts = loc.hourly?.wind_gusts_10m || [];
+      const precs = loc.hourly?.precipitation || [];
+
+      let startIdx = times.findIndex(t => t >= nowHourStr);
+      if (startIdx < 0) startIdx = 0;
+      const endIdx = Math.min(times.length, startIdx + 6);
+
+      let maxRainProb6h = 0;
+      let maxGust6h = Number(cur.wind_gusts_10m) || 0;
+      let sumRain6h = 0;
+      for (let i = startIdx; i < endIdx; i++) {
+        maxRainProb6h = Math.max(maxRainProb6h, Number(probs[i]) || 0);
+        maxGust6h = Math.max(maxGust6h, Number(gusts[i]) || 0);
+        sumRain6h += Number(precs[i]) || 0;
+      }
+
+      byRegion.set(reg.id, {
+        tempC: Number((Number(cur.temperature_2m) || 0).toFixed(1)),
+        humidity: Math.round(Number(cur.relative_humidity_2m) || 0),
+        rainMm: Number((Number(cur.precipitation) || Number(cur.rain) || 0).toFixed(1)),
+        windKmh: Math.round(Number(cur.wind_speed_10m) || 0),
+        gustKmh: Math.round(Number(cur.wind_gusts_10m) || 0),
+        weatherCode: Number(cur.weather_code) || 0,
+        weatherLabel: wmoWeatherLabel(cur.weather_code),
+        maxRainProb6h: Math.round(maxRainProb6h),
+        maxGust6h: Math.round(maxGust6h),
+        sumRain6h: Number(sumRain6h.toFixed(1)),
+        updatedAt: cur.time || ''
+      });
+    });
+
+    return byRegion;
+  } catch (err) {
+    console.warn('[enel-fetcher] Warning: failed to fetch Open-Meteo weather:', err.message);
+    return new Map();
   }
 }
 
@@ -180,10 +420,12 @@ export async function fetchEnelSnapshot() {
   const startedAt = Date.now();
   const collectedAt = new Date().toISOString();
 
-  // 1. Fetch servlet summary + map page in parallel
-  const [summaryRes, mapPageData] = await Promise.all([
+  // 1. Fetch Enel servlet, Enel map page, INMET alerts, and Open-Meteo regional weather in parallel
+  const [summaryRes, mapPageData, inmet, weatherByRegion] = await Promise.all([
     fetchWithRetry(`${ENEL_SERVLET}?site=pt`, { headers: HEADERS_JSON }, 2, 18000),
-    fetchMapPageData()
+    fetchMapPageData(),
+    fetchInmetAlerts(),
+    fetchRegionalWeather()
   ]);
 
   if (!summaryRes) {
@@ -239,7 +481,10 @@ export async function fetchEnelSnapshot() {
     }
   }
 
-  // 3. Aggregate globals, municipalities, bairros, duration brackets, causes, statuses
+  // Reference "now" based on Enel's own timestamp (fallback to system clock) for overdue forecast detection
+  const refNowMs = parseBrDateTimeMs(meta.lastUpdate) || Date.now();
+
+  // 3. Aggregate globals, municipalities, regions, bairros, duration brackets, forecasts, field pipeline
   const globalBuckets = emptyBuckets();
   const causesMap = new Map();
   const statusMap = new Map();
@@ -249,8 +494,58 @@ export async function fetchEnelSnapshot() {
   let totalEmergenciais = 0;
   let totalProgramadas = 0;
   let totalEquipesAtivasMun = 0;
+  let totalEquipesBaseSum = 0;
 
-  // Build Regioes lookup by municipio IBGE / name
+  // Deep analytics accumulators
+  let globalChi = 0;
+  let globalDurSum = 0;
+  let globalDurCount = 0;
+  let globalMaxDur = 0;
+  let longestOccurrence = null;
+  let criticas6hCount = 0;
+  let criticas6hClients = 0;
+  let criticas24hCount = 0;
+  let criticas24hClients = 0;
+  let previsaoCom = 0;
+  let previsaoSem = 0;
+  let previsaoAtrasadas = 0;
+  let previsaoAtrasadasClients = 0;
+  let previsaoProx1h = 0;
+  let previsaoProx3h = 0;
+  let previsaoProx6h = 0;
+  let previsaoMais6h = 0;
+
+  const pipeline = {
+    preparacao: { occ: 0, clients: 0 },
+    deslocamento: { occ: 0, clients: 0 },
+    execucao: { occ: 0, clients: 0 },
+    outros: { occ: 0, clients: 0 }
+  };
+
+  // Regional aggregators
+  const regionAggMap = new Map();
+  for (const reg of RJ_REGIONS) {
+    regionAggMap.set(reg.id, {
+      id: reg.id,
+      name: reg.name,
+      refCity: reg.refCity,
+      municipiosTotal: 0,
+      municipiosComOcorrencia: 0,
+      clientesTotais: 0,
+      clientesSemLuz: 0,
+      totalOcorrencias: 0,
+      emergenciais: 0,
+      programadas: 0,
+      equipesAtivas: 0,
+      chiTotal: 0,
+      criticas6h: 0,
+      atrasadas: 0,
+      topCity: '',
+      topCitySemLuz: 0
+    });
+  }
+
+  // Build Regioes lookup by municipio name
   const regioesByMunNorm = new Map();
   const regioesRaw = Array.isArray(mapPageData?.Regioes) ? mapPageData.Regioes : [];
   for (const r of regioesRaw) {
@@ -286,6 +581,8 @@ export async function fetchEnelSnapshot() {
     const norm = normalizeName(name);
     const geoInfo = ibgeByNormName.get(norm) || {};
     const idMunicipio = geoInfo.idMunicipio || '';
+    const regionDef = getRegionForMunicipio(name);
+    const regAgg = regionAggMap.get(regionDef.id);
 
     const clientesTotais = Number(raw.clientesTotais) || 0;
     const clientesSemLuz = Number(raw.clientesSemLuz) || 0;
@@ -298,6 +595,14 @@ export async function fetchEnelSnapshot() {
     const munBuckets = emptyBuckets();
     let munEmerg = 0;
     let munProg = 0;
+    let munChi = 0;
+    let munDurSum = 0;
+    let munMaxDur = 0;
+    let munCrit6h = 0;
+    let munCrit24h = 0;
+    let munComPrev = 0;
+    let munAtrasadas = 0;
+    const munPipe = { preparacao: 0, deslocamento: 0, execucao: 0, outros: 0 };
     const bairroAgg = new Map();
 
     for (const occ of munOccs) {
@@ -308,6 +613,73 @@ export async function fetchEnelSnapshot() {
       const scheduled = isScheduledType(occ.tp);
       if (scheduled) munProg++;
       else munEmerg++;
+
+      munChi += occ.chi;
+      globalChi += occ.chi;
+      munDurSum += occ.d;
+      globalDurSum += occ.d;
+      globalDurCount++;
+
+      if (occ.d > munMaxDur) munMaxDur = occ.d;
+      if (occ.d > globalMaxDur) {
+        globalMaxDur = occ.d;
+        longestOccurrence = { n: occ.n, m: occ.m, b: occ.b, d: occ.d, a: occ.a, st: occ.st };
+      }
+
+      if (occ.d >= 6) {
+        munCrit6h++;
+        criticas6hCount++;
+        criticas6hClients += occ.a;
+      }
+      if (occ.d >= 24) {
+        munCrit24h++;
+        criticas24hCount++;
+        criticas24hClients += occ.a;
+      }
+
+      // Forecast analysis
+      const prMs = parseBrDateTimeMs(occ.pr);
+      if (prMs) {
+        munComPrev++;
+        previsaoCom++;
+        const diffH = (prMs - refNowMs) / 3600000;
+        if (diffH < -0.08) {
+          occ.ov = 1; // overdue forecast flag!
+          munAtrasadas++;
+          previsaoAtrasadas++;
+          previsaoAtrasadasClients += occ.a;
+        } else if (diffH <= 1) {
+          previsaoProx1h++;
+        } else if (diffH <= 3) {
+          previsaoProx3h++;
+        } else if (diffH <= 6) {
+          previsaoProx6h++;
+        } else {
+          previsaoMais6h++;
+        }
+      } else {
+        previsaoSem++;
+      }
+
+      // Field status pipeline
+      const stNorm = normalizeName(occ.st);
+      if (stNorm.includes('execu')) {
+        pipeline.execucao.occ++;
+        pipeline.execucao.clients += occ.a;
+        munPipe.execucao++;
+      } else if (stNorm.includes('desloc')) {
+        pipeline.deslocamento.occ++;
+        pipeline.deslocamento.clients += occ.a;
+        munPipe.deslocamento++;
+      } else if (stNorm.includes('prepara')) {
+        pipeline.preparacao.occ++;
+        pipeline.preparacao.clients += occ.a;
+        munPipe.preparacao++;
+      } else {
+        pipeline.outros.occ++;
+        pipeline.outros.clients += occ.a;
+        munPipe.outros++;
+      }
 
       const cEntry = causesMap.get(occ.c) || { causa: occ.c, ocorrencias: 0, afetados: 0 };
       cEntry.ocorrencias++;
@@ -324,12 +696,15 @@ export async function fetchEnelSnapshot() {
         bairroAgg.set(bNorm, {
           municipio: name,
           idMunicipio,
+          regionId: regionDef.id,
           bairro: occ.b,
           afetados: 0,
           ocorrencias: 0,
           emergenciais: 0,
           programadas: 0,
           maxDuracao: 0,
+          chi: 0,
+          atrasadas: 0,
           previsao: '',
           buckets: emptyBuckets()
         });
@@ -337,6 +712,8 @@ export async function fetchEnelSnapshot() {
       const ba = bairroAgg.get(bNorm);
       ba.afetados += occ.a;
       ba.ocorrencias++;
+      ba.chi = Number((ba.chi + occ.chi).toFixed(1));
+      if (occ.ov) ba.atrasadas++;
       if (scheduled) ba.programadas++;
       else ba.emergenciais++;
       if (occ.d > ba.maxDuracao) ba.maxDuracao = occ.d;
@@ -344,7 +721,6 @@ export async function fetchEnelSnapshot() {
       ba.buckets[bKey] += occ.a;
     }
 
-    // If occurrence details failed for this municipality, treat totalItems as emergency estimate
     if (munOccs.length === 0 && totalItems > 0) {
       munEmerg = totalItems;
     }
@@ -355,8 +731,9 @@ export async function fetchEnelSnapshot() {
     totalEmergenciais += munEmerg;
     totalProgramadas += munProg;
     totalEquipesAtivasMun += equipesAtivas;
+    totalEquipesBaseSum += equipesTotal;
 
-    // Merge Regioes geo IDs into bairro summary where matching
+    // Merge Regioes geo IDs into bairro summary
     const munRegioes = regioesByMunNorm.get(norm) || [];
     for (const reg of munRegioes) {
       const bNorm = normalizeName(reg.bairro);
@@ -366,6 +743,7 @@ export async function fetchEnelSnapshot() {
         bairroAgg.set(bNorm, {
           municipio: name,
           idMunicipio: idMunicipio || reg.idMunicipio,
+          regionId: regionDef.id,
           idRegiao: reg.idRegiao,
           bairro: reg.bairro,
           afetados: reg.total,
@@ -373,6 +751,8 @@ export async function fetchEnelSnapshot() {
           emergenciais: 0,
           programadas: 0,
           maxDuracao: reg.semLuz48h > 0 ? 48 : reg.semLuz24h > 0 ? 24 : reg.semLuz12h > 0 ? 12 : reg.semLuz6h > 0 ? 6 : reg.semLuz3h > 0 ? 3 : 1,
+          chi: 0,
+          atrasadas: 0,
           previsao: '',
           buckets: {
             lt1h: reg.semLuz1h,
@@ -388,13 +768,33 @@ export async function fetchEnelSnapshot() {
     }
 
     const munBairros = Array.from(bairroAgg.values()).sort((a, b) => b.afetados - a.afetados || b.ocorrencias - a.ocorrencias);
-    for (const b of munBairros) {
-      bairrosIndex.push(b);
+    for (const b of munBairros) bairrosIndex.push(b);
+
+    const avgDurH = munOccs.length > 0 ? Number((munDurSum / munOccs.length).toFixed(2)) : 0;
+    const clientesPorEquipe = equipesAtivas > 0 ? Math.round(clientesSemLuz / equipesAtivas) : clientesSemLuz;
+
+    // Roll up into RJ macro-region
+    regAgg.municipiosTotal++;
+    if (totalItems > 0 || clientesSemLuz > 0) regAgg.municipiosComOcorrencia++;
+    regAgg.clientesTotais += clientesTotais;
+    regAgg.clientesSemLuz += clientesSemLuz;
+    regAgg.totalOcorrencias += totalItems;
+    regAgg.emergenciais += munEmerg;
+    regAgg.programadas += munProg;
+    regAgg.equipesAtivas += equipesAtivas;
+    regAgg.chiTotal = Number((regAgg.chiTotal + munChi).toFixed(1));
+    regAgg.criticas6h += munCrit6h;
+    regAgg.atrasadas += munAtrasadas;
+    if (clientesSemLuz > regAgg.topCitySemLuz) {
+      regAgg.topCitySemLuz = clientesSemLuz;
+      regAgg.topCity = name;
     }
 
     municipalities.push({
       idMunicipio,
       municipio: name,
+      regionId: regionDef.id,
+      regionName: regionDef.name,
       clientesTotais,
       clientesSemLuz,
       pctInterrompidos: pct,
@@ -403,6 +803,17 @@ export async function fetchEnelSnapshot() {
       programadas: munProg,
       equipesAtivas,
       equipesTotal,
+      clientesPorEquipe,
+      chiTotal: Number(munChi.toFixed(1)),
+      avgDuracaoH: avgDurH,
+      maxDuracaoH: Number(munMaxDur.toFixed(2)),
+      criticas6h: munCrit6h,
+      criticas24h: munCrit24h,
+      comPrevisao: munComPrev,
+      atrasadas: munAtrasadas,
+      pipeline: munPipe,
+      topBairro: munBairros[0]?.bairro || '',
+      topBairroAfetados: munBairros[0]?.afetados || 0,
       bairrosAfetados: munBairros.length,
       buckets: munBuckets,
       center: geoInfo.center || null
@@ -413,11 +824,29 @@ export async function fetchEnelSnapshot() {
   bairrosIndex.sort((a, b) => b.afetados - a.afetados || b.ocorrencias - a.ocorrencias);
   allOccurrences.sort((a, b) => b.a - a.a || b.d - a.d);
 
+  // Finalize macro-regions with weather + climate risk
+  const hasRjInmet = (inmet.rjAlerts || []).length > 0;
+  const regions = Array.from(regionAggMap.values()).map(r => {
+    const w = weatherByRegion.get(r.id) || null;
+    const pct = r.clientesTotais > 0 ? Number(((r.clientesSemLuz / r.clientesTotais) * 100).toFixed(2)) : 0;
+    const risk = w
+      ? computeWeatherRisk(w.rainMm, w.gustKmh, w.weatherCode, w.maxRainProb6h, w.maxGust6h, hasRjInmet)
+      : 'baixo';
+    return {
+      ...r,
+      pctInterrompidos: pct,
+      clientesPorEquipe: r.equipesAtivas > 0 ? Math.round(r.clientesSemLuz / r.equipesAtivas) : r.clientesSemLuz,
+      weather: w ? { ...w, risk } : null
+    };
+  }).sort((a, b) => b.clientesSemLuz - a.clientesSemLuz);
+
+  const equipesGlobal = Number(meta.totalEquipes) || totalEquipesAtivasMun;
   const pctGlobal = totalClientesAtivos > 0 ? Number(((totalClientesSemLuz / totalClientesAtivos) * 100).toFixed(2)) : 0;
+  const avgDurGlobal = globalDurCount > 0 ? Number((globalDurSum / globalDurCount).toFixed(2)) : 0;
 
   const snapshot = {
     meta: {
-      source: 'Enel Distribuição Rio (API Oficial)',
+      source: 'Enel Distribuição Rio + INMET + Open-Meteo',
       collectedAt,
       enelLastUpdate: String(meta.lastUpdate || ''),
       enelMapUpdate: String(mapPageData?.Operacao?.DataDaAtualizacao || ''),
@@ -428,7 +857,8 @@ export async function fetchEnelSnapshot() {
       durationMs: Date.now() - startedAt
     },
     summary: {
-      equipesEmAtendimento: Number(meta.totalEquipes) || totalEquipesAtivasMun,
+      equipesEmAtendimento: equipesGlobal,
+      equipesSomaMunicipios: totalEquipesAtivasMun,
       clientesAtivos: totalClientesAtivos,
       clientesInterrompidos: totalClientesSemLuz,
       pctInterrompidos: pctGlobal,
@@ -437,8 +867,30 @@ export async function fetchEnelSnapshot() {
       ocorrenciasProgramadas: totalProgramadas,
       pctEmergenciais: totalOcorrencias > 0 ? Number(((totalEmergenciais / totalOcorrencias) * 100).toFixed(2)) : 0,
       pctProgramadas: totalOcorrencias > 0 ? Number(((totalProgramadas / totalOcorrencias) * 100).toFixed(2)) : 0,
+      clientesPorEquipe: equipesGlobal > 0 ? Math.round(totalClientesSemLuz / equipesGlobal) : 0,
+      ocorrenciasPorEquipe: equipesGlobal > 0 ? Number((totalOcorrencias / equipesGlobal).toFixed(1)) : 0,
+      chiTotal: Number(globalChi.toFixed(1)),
+      avgDuracaoH: avgDurGlobal,
+      maxDuracaoH: Number(globalMaxDur.toFixed(2)),
+      longestOccurrence,
+      criticas6h: { ocorrencias: criticas6hCount, clientes: criticas6hClients },
+      criticas24h: { ocorrencias: criticas24hCount, clientes: criticas24hClients },
+      previsoes: {
+        comPrevisao: previsaoCom,
+        semPrevisao: previsaoSem,
+        pctComPrevisao: globalDurCount > 0 ? Number(((previsaoCom / globalDurCount) * 100).toFixed(1)) : 0,
+        atrasadas: previsaoAtrasadas,
+        atrasadasClientes: previsaoAtrasadasClients,
+        prox1h: previsaoProx1h,
+        prox3h: previsaoProx3h,
+        prox6h: previsaoProx6h,
+        mais6h: previsaoMais6h
+      },
+      pipeline,
       buckets: globalBuckets
     },
+    weatherAlerts: inmet,
+    regions,
     causes: Array.from(causesMap.values()).sort((a, b) => b.afetados - a.afetados),
     statuses: Array.from(statusMap.values()).sort((a, b) => b.ocorrencias - a.ocorrencias),
     municipalities,

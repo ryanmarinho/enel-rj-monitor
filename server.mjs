@@ -132,7 +132,38 @@ function loadInitialState() {
   }
 }
 
+function computeSqliteTrends(snapshot) {
+  try {
+    const prev = db.prepare('SELECT collected_at, clientes_interrompidos, total_ocorrencias, id FROM snapshots ORDER BY id DESC LIMIT 1').get();
+    if (!prev) {
+      return { prevPointAt: null, deltaClientsPrev: 0, deltaOccPrev: 0, deltaClients1h: null, deltaOcc1h: null, munDeltaPrev: {} };
+    }
+    const cutoff1h = new Date(Date.parse(snapshot.meta.collectedAt) - 55 * 60 * 1000).toISOString();
+    const ref1h = db.prepare('SELECT clientes_interrompidos, total_ocorrencias FROM snapshots WHERE collected_at <= ? ORDER BY collected_at DESC LIMIT 1').get(cutoff1h);
+    const prevMuns = db.prepare('SELECT municipio, clientes_sem_luz FROM municipality_history WHERE snapshot_id = ?').all(prev.id);
+    const prevMunMap = new Map(prevMuns.map(r => [r.municipio, r.clientes_sem_luz]));
+    const munDeltaPrev = {};
+    for (const m of snapshot.municipalities) {
+      const d = m.clientesSemLuz - (prevMunMap.get(m.municipio) || 0);
+      if (d !== 0) munDeltaPrev[m.municipio] = d;
+    }
+    return {
+      prevPointAt: prev.collected_at,
+      deltaClientsPrev: snapshot.summary.clientesInterrompidos - (prev.clientes_interrompidos || 0),
+      deltaOccPrev: snapshot.summary.totalOcorrencias - (prev.total_ocorrencias || 0),
+      deltaClients1h: ref1h ? snapshot.summary.clientesInterrompidos - (ref1h.clientes_interrompidos || 0) : null,
+      deltaOcc1h: ref1h ? snapshot.summary.totalOcorrencias - (ref1h.total_ocorrencias || 0) : null,
+      munDeltaPrev
+    };
+  } catch {
+    return { prevPointAt: null, deltaClientsPrev: 0, deltaOccPrev: 0, deltaClients1h: null, deltaOcc1h: null, munDeltaPrev: {} };
+  }
+}
+
 function persistSnapshot(snapshot, occurrences) {
+  if (!snapshot.trends) {
+    snapshot.trends = computeSqliteTrends(snapshot);
+  }
   const collectedAt = snapshot.meta.collectedAt;
   const s = snapshot.summary;
   const payloadStr = JSON.stringify(snapshot);
