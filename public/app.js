@@ -1,7 +1,22 @@
-/* Monitor Enel RJ v2.0 — Frontend App (Desktop PC + Android PWA) */
+/* Monitor Enel RJ v5.1 — Frontend App (Cloudflare 24/7 + Desktop PC + Android PWA) */
 
+const CLOUDFLARE_API = 'https://enel-rj-monitor.ryanmarinho.workers.dev';
 const CLOUD_RAW_BASE = 'https://raw.githubusercontent.com/ryanmarinho/enel-rj-monitor/data';
 const POLL_MS = 5 * 60 * 1000;
+
+function hasBackendApi() {
+  return state.mode === 'local-sqlite' || state.mode === 'cloudflare-d1';
+}
+
+function apiUrl(path) {
+  return state.mode === 'cloudflare-d1' ? `${CLOUDFLARE_API}${path}` : `.${path}`;
+}
+
+function restoreModeBadge() {
+  if (state.mode === 'cloudflare-d1') updateLiveBadge('Cloudflare 24/7 • 5 min', 'local');
+  else if (state.mode === 'local-sqlite') updateLiveBadge('Local SQLite • 5 min', 'local');
+  else updateLiveBadge('Nuvem GitHub • 5 min', 'cloud');
+}
 
 const BUCKET_META = [
   { key: 'lt1h', label: 'Abaixo de 1 hora', color: '#38bdf8' },
@@ -332,27 +347,39 @@ async function fetchJsonWithTimeout(url, timeoutMs = 8000, options = {}) {
 }
 
 async function detectMode() {
-  // On static GitHub Pages, skip /api/health to avoid a wasted 404 request and boot faster
-  if (location.hostname.endsWith('.github.io')) {
-    state.mode = 'cloud';
-    updateLiveBadge('Nuvem • 5 min', 'cloud');
-    $('diary-sync-status').textContent = 'Navegador (PWA)';
-    return;
-  }
-  try {
-    const health = await fetchJsonWithTimeout('./api/health', 2000);
-    if (health?.ok && health.mode === 'local-sqlite') {
-      state.mode = 'local-sqlite';
-      updateLiveBadge('Local SQLite • 5 min', 'local');
-      if (health.nextPollInMs > 0) {
-        state.nextRefreshAt = Date.now() + health.nextPollInMs + 2500;
+  // 1. If running on localhost / LAN, prefer local SQLite daemon when available
+  if (!location.hostname.endsWith('.github.io')) {
+    try {
+      const health = await fetchJsonWithTimeout('./api/health', 2000);
+      if (health?.ok && health.mode === 'local-sqlite') {
+        state.mode = 'local-sqlite';
+        restoreModeBadge();
+        if (health.nextPollInMs > 0) {
+          state.nextRefreshAt = Date.now() + health.nextPollInMs + 2500;
+        }
+        $('diary-sync-status').textContent = 'SQLite + Navegador';
+        return;
       }
-      $('diary-sync-status').textContent = 'SQLite + Navegador';
+    } catch {}
+  }
+
+  // 2. Connect to 24/7 Cloudflare Workers + D1 Edge API (PC-independent, Cron 5 min)
+  try {
+    const cf = await fetchJsonWithTimeout(`${CLOUDFLARE_API}/api/health`, 4000);
+    if (cf?.ok && cf.mode === 'cloudflare-d1') {
+      state.mode = 'cloudflare-d1';
+      restoreModeBadge();
+      if (cf.nextPollInMs > 0) {
+        state.nextRefreshAt = Date.now() + cf.nextPollInMs + 2500;
+      }
+      $('diary-sync-status').textContent = 'Cloudflare D1 (PC + Android)';
       return;
     }
   } catch {}
+
+  // 3. Fallback to static GitHub data branch
   state.mode = 'cloud';
-  updateLiveBadge('Nuvem • 5 min', 'cloud');
+  restoreModeBadge();
   $('diary-sync-status').textContent = 'Navegador (PWA)';
 }
 
@@ -393,17 +420,35 @@ async function loadData(forceLive = false) {
   const prevEnelUpdate = state.snapshot?.meta?.enelLastUpdate || '';
 
   try {
-    if (state.mode === 'local-sqlite') {
-      if (forceLive) {
-        showToast('Consultando Enel RJ, INMET e Clima ao vivo...');
-        await fetchJsonWithTimeout('./api/refresh', 35000, { method: 'POST' });
+    if (hasBackendApi()) {
+      try {
+        if (forceLive) {
+          showToast(
+            state.mode === 'cloudflare-d1'
+              ? 'Consultando Enel RJ, INMET e Clima via Cloudflare Edge...'
+              : 'Consultando Enel RJ, INMET e Clima ao vivo...'
+          );
+          await fetchJsonWithTimeout(apiUrl('/api/refresh'), 35000, { method: 'POST' });
+        }
+        const [snap, occ] = await Promise.all([
+          fetchJsonWithTimeout(apiUrl('/api/latest'), 12000),
+          fetchJsonWithTimeout(apiUrl('/api/occurrences'), 12000)
+        ]);
+        state.snapshot = snap;
+        state.occurrences = occ.items || [];
+      } catch (apiErr) {
+        if (state.mode === 'cloudflare-d1') {
+          console.warn('Cloudflare API indisponível temporariamente, usando fallback GitHub:', apiErr);
+          const [snap, occ] = await Promise.all([
+            fetchFreshestCloudJson('latest.json', forceLive),
+            fetchFreshestCloudJson('occurrences.json', forceLive)
+          ]);
+          state.snapshot = snap;
+          state.occurrences = occ.items || [];
+        } else {
+          throw apiErr;
+        }
       }
-      const [snap, occ] = await Promise.all([
-        fetchJsonWithTimeout('./api/latest', 12000),
-        fetchJsonWithTimeout('./api/occurrences', 12000)
-      ]);
-      state.snapshot = snap;
-      state.occurrences = occ.items || [];
     } else {
       const [snap, occ] = await Promise.all([
         fetchFreshestCloudJson('latest.json', forceLive),
@@ -419,6 +464,7 @@ async function loadData(forceLive = false) {
     } catch {}
 
     $('status-banner').hidden = true;
+    restoreModeBadge();
     state.lastFetchAt = Date.now();
     state.nextRefreshAt = Date.now() + POLL_MS;
 
@@ -462,17 +508,24 @@ async function loadHistory() {
   const cmp = state.compareCity || '';
 
   try {
-    if (state.mode === 'local-sqlite') {
+    if (hasBackendApi()) {
       const p1 = new URLSearchParams({ range });
       if (mun) p1.set('municipio', mun);
-      const reqs = [fetchJsonWithTimeout(`./api/history?${p1}`, 10000)];
+      if (state.mode === 'cloudflare-d1' && !mun && range !== '7d' && range !== '30d') {
+        p1.set('spark', '1');
+      }
+      const reqs = [fetchJsonWithTimeout(apiUrl(`/api/history?${p1}`), 10000)];
       if (cmp) {
         const p2 = new URLSearchParams({ range, municipio: cmp });
-        reqs.push(fetchJsonWithTimeout(`./api/history?${p2}`, 10000));
+        reqs.push(fetchJsonWithTimeout(apiUrl(`/api/history?${p2}`), 10000));
       }
       const [d1, d2] = await Promise.all(reqs);
       state.historyPoints = d1.points || [];
       state.comparePoints = d2 ? (d2.points || []) : [];
+      if (state.mode === 'cloudflare-d1' && !mun && range !== '7d' && range !== '30d' && Array.isArray(d1.points)) {
+        state.rawHistory24h = d1.points;
+        renderFavorites();
+      }
     } else {
       const isLong = range === '7d' || range === '30d';
       const file = isLong ? 'history-daily.json' : 'history-24h.json';
@@ -545,14 +598,23 @@ async function loadFavorites() {
   } catch {
     state.favorites = [];
   }
-  if (state.mode === 'local-sqlite') {
+  if (hasBackendApi()) {
     try {
-      const res = await fetchJsonWithTimeout('./api/favorites', 4000);
-      if (Array.isArray(res.favorites) && res.favorites.length) {
+      const res = await fetchJsonWithTimeout(apiUrl('/api/favorites'), 4500);
+      if (Array.isArray(res.favorites)) {
+        const remoteIds = new Set(res.favorites.map(f => f.id));
+        const localOnly = state.favorites.filter(f => !remoteIds.has(f.id));
         const byId = new Map(state.favorites.map(f => [f.id, f]));
         for (const f of res.favorites) byId.set(f.id, f);
         state.favorites = Array.from(byId.values());
         localStorage.setItem(LS.favorites, JSON.stringify(state.favorites));
+        for (const f of localOnly) {
+          fetch(apiUrl('/api/favorites'), {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(f)
+          }).catch(() => {});
+        }
       }
     } catch {}
   }
@@ -570,16 +632,16 @@ async function togglePinCurrentScope() {
   if (idx >= 0) {
     state.favorites.splice(idx, 1);
     localStorage.setItem(LS.favorites, JSON.stringify(state.favorites));
-    if (state.mode === 'local-sqlite') {
-      fetch(`./api/favorites/${encodeURIComponent(id)}`, { method: 'DELETE' }).catch(() => {});
+    if (hasBackendApi()) {
+      fetch(apiUrl(`/api/favorites/${encodeURIComponent(id)}`), { method: 'DELETE' }).catch(() => {});
     }
     showToast(`Removido dos favoritos: ${bairro ? `${bairro}, ${mun}` : mun}`);
   } else {
     const fav = { id, municipio: mun, bairro, alert_enabled: 1, created_at: new Date().toISOString() };
     state.favorites.push(fav);
     localStorage.setItem(LS.favorites, JSON.stringify(state.favorites));
-    if (state.mode === 'local-sqlite') {
-      fetch('./api/favorites', {
+    if (hasBackendApi()) {
+      fetch(apiUrl('/api/favorites'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(fav)
@@ -1211,8 +1273,8 @@ function renderFavorites() {
       state.favorites = state.favorites.filter(f => f.id !== id);
       if (state.homeFavId === id) { state.homeFavId = ''; localStorage.removeItem(LS.homeFav); }
       localStorage.setItem(LS.favorites, JSON.stringify(state.favorites));
-      if (state.mode === 'local-sqlite') {
-        fetch(`./api/favorites/${encodeURIComponent(id)}`, { method: 'DELETE' }).catch(() => {});
+      if (hasBackendApi()) {
+        fetch(apiUrl(`/api/favorites/${encodeURIComponent(id)}`), { method: 'DELETE' }).catch(() => {});
       }
       renderFavorites();
       renderScopeHeader();
@@ -2051,9 +2113,11 @@ function renderCharts() {
   const tickColor = isDark ? '#94a3b8' : '#64748b';
 
   $('hist-scope-subtitle').textContent = state.selectedMunicipio ? `• ${state.selectedMunicipio}` : '• Toda a Enel RJ';
-  $('hist-persistence-info').textContent = state.mode === 'local-sqlite'
-    ? 'Série histórica persistida no banco SQLite local (coleta automática a cada 5 min).'
-    : 'Série histórica persistida na nuvem GitHub (coleta automática a cada 5 min).';
+  $('hist-persistence-info').textContent = state.mode === 'cloudflare-d1'
+    ? 'Série histórica persistida 24/7 no Cloudflare D1 (Cron automático a cada 5 min, independente do PC).'
+    : state.mode === 'local-sqlite'
+      ? 'Série histórica persistida no banco SQLite local (coleta automática a cada 5 min).'
+      : 'Série histórica persistida na nuvem GitHub (backup automático).';
 
   const pts = state.historyPoints.length
     ? state.historyPoints
@@ -2294,14 +2358,23 @@ function renderHighlights() {
 
 async function loadDiary() {
   try { state.diary = JSON.parse(localStorage.getItem(LS.diary) || '[]'); } catch { state.diary = []; }
-  if (state.mode === 'local-sqlite') {
+  if (hasBackendApi()) {
     try {
-      const res = await fetchJsonWithTimeout('./api/diary', 4000);
+      const res = await fetchJsonWithTimeout(apiUrl('/api/diary'), 4500);
       if (Array.isArray(res.entries)) {
+        const remoteIds = new Set(res.entries.map(e => e.id));
+        const localOnly = state.diary.filter(e => !remoteIds.has(e.id));
         const byId = new Map(state.diary.map(e => [e.id, e]));
         for (const e of res.entries) byId.set(e.id, e);
         state.diary = Array.from(byId.values()).sort((a, b) => Date.parse(b.started_at) - Date.parse(a.started_at));
         localStorage.setItem(LS.diary, JSON.stringify(state.diary));
+        for (const e of localOnly) {
+          fetch(apiUrl('/api/diary'), {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(e)
+          }).catch(() => {});
+        }
       }
     } catch {}
   }
@@ -2315,8 +2388,8 @@ async function saveDiaryEntry(entry) {
   state.diary.sort((a, b) => Date.parse(b.started_at) - Date.parse(a.started_at));
   localStorage.setItem(LS.diary, JSON.stringify(state.diary));
 
-  if (state.mode === 'local-sqlite') {
-    fetch('./api/diary', {
+  if (hasBackendApi()) {
+    fetch(apiUrl('/api/diary'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(entry)
@@ -2328,8 +2401,8 @@ async function saveDiaryEntry(entry) {
 async function deleteDiaryEntry(id) {
   state.diary = state.diary.filter(e => e.id !== id);
   localStorage.setItem(LS.diary, JSON.stringify(state.diary));
-  if (state.mode === 'local-sqlite') {
-    fetch(`./api/diary/${encodeURIComponent(id)}`, { method: 'DELETE' }).catch(() => {});
+  if (hasBackendApi()) {
+    fetch(apiUrl(`/api/diary/${encodeURIComponent(id)}`), { method: 'DELETE' }).catch(() => {});
   }
   renderDiary();
   showToast('Registro excluído do diário.');

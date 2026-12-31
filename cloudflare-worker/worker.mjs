@@ -183,18 +183,28 @@ function computeHealthScore({ pct, crit6hRatio, overdueRatio, cliPerCrew, hasInm
   return { score: clamped, level, label };
 }
 
-async function fetchJsonSafe(url, headers = {}, timeoutMs = 10000) {
+async function fetchJsonDetailed(url, headers = {}, timeoutMs = 10000) {
   const ctrl = new AbortController();
   const t = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
     const res = await fetch(url, { headers, signal: ctrl.signal });
     clearTimeout(t);
-    if (!res.ok) return null;
-    return await res.json();
-  } catch {
+    const ct = res.headers.get('content-type') || '';
+    if (!res.ok) {
+      const txt = await res.text().catch(() => '');
+      return { ok: false, status: res.status, contentType: ct, snippet: txt.slice(0, 180) };
+    }
+    const data = await res.json();
+    return { ok: true, status: res.status, data };
+  } catch (err) {
     clearTimeout(t);
-    return null;
+    return { ok: false, status: 0, error: String(err?.message || err) };
   }
+}
+
+async function fetchJsonSafe(url, headers = {}, timeoutMs = 10000) {
+  const r = await fetchJsonDetailed(url, headers, timeoutMs);
+  return r.ok ? r.data : null;
 }
 
 async function fetchMapPageData() {
@@ -356,18 +366,20 @@ async function collectAndPersist(env, reason = 'cron') {
   const collectedAt = new Date().toISOString();
 
   // 1. Base parallel fetches (3-4 external subrequests)
-  const [summaryPayload, mapPageData, inmet, weatherByRegion] = await Promise.all([
-    fetchJsonSafe(`${ENEL_SERVLET}?site=pt`, HEADERS_JSON, 12000),
+  const [summaryRes, mapPageData, inmet, weatherByRegion] = await Promise.all([
+    fetchJsonDetailed(`${ENEL_SERVLET}?site=pt`, HEADERS_JSON, 12000),
     fetchMapPageData(),
     getOrFetchInmet(env),
     fetchRegionalWeather()
   ]);
 
+  const summaryPayload = summaryRes.ok ? summaryRes.data : null;
   const rawMunicipios = Array.isArray(summaryPayload?.data) ? summaryPayload.data : [];
   const meta = summaryPayload?.meta || {};
   if (!rawMunicipios.length) {
-    console.error(JSON.stringify({ event: 'collect_failed', reason, error: 'empty_enel_summary' }));
-    throw new Error('Enel RJ API indisponível no momento');
+    const diag = { status: summaryRes.status, contentType: summaryRes.contentType || '', error: summaryRes.error || '', snippet: summaryRes.snippet || '' };
+    console.error(JSON.stringify({ event: 'collect_failed', reason, ...diag }));
+    throw new Error(`Enel RJ API indisponível (HTTP ${diag.status}${diag.error ? ': ' + diag.error : ''})`);
   }
 
   // 2. Fetch detailed occurrences for top 34 municipalities (stays safely under Free Plan 50 subrequests!)
@@ -1017,6 +1029,20 @@ export default {
         ).run();
         const entry = await env.DB.prepare('SELECT * FROM diary_entries WHERE id = ?').bind(id).first();
         return jsonResponse({ entry }, 201);
+      }
+
+      if (pathname.startsWith('/api/diary/') && request.method === 'PATCH') {
+        const id = decodeURIComponent(pathname.slice('/api/diary/'.length));
+        const body = await request.json();
+        const existing = await env.DB.prepare('SELECT * FROM diary_entries WHERE id = ?').bind(id).first();
+        if (!existing) return jsonResponse({ error: 'Registro não encontrado' }, 404);
+        const endedAt = body.ended_at !== undefined ? body.ended_at : existing.ended_at;
+        const protocol = body.protocol !== undefined ? String(body.protocol) : existing.protocol;
+        const notes = body.notes !== undefined ? String(body.notes) : existing.notes;
+        await env.DB.prepare('UPDATE diary_entries SET ended_at = ?, protocol = ?, notes = ? WHERE id = ?')
+          .bind(endedAt, protocol, notes, id).run();
+        const entry = await env.DB.prepare('SELECT * FROM diary_entries WHERE id = ?').bind(id).first();
+        return jsonResponse({ entry });
       }
 
       if (pathname.startsWith('/api/diary/') && request.method === 'DELETE') {

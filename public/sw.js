@@ -1,4 +1,4 @@
-const CACHE_SHELL = 'enel-rj-shell-v9';
+const CACHE_SHELL = 'enel-rj-shell-v10';
 const CACHE_GEO = 'enel-rj-geo-v1';
 const CACHE_DATA = 'enel-rj-data-v1';
 
@@ -47,7 +47,12 @@ self.addEventListener('fetch', event => {
   }
 
   // Live API & JSON data: Network-First with offline fallback
-  if (url.pathname.includes('/api/') || url.pathname.includes('/data/') || url.hostname === 'raw.githubusercontent.com') {
+  if (
+    url.pathname.includes('/api/') ||
+    url.pathname.includes('/data/') ||
+    url.hostname === 'raw.githubusercontent.com' ||
+    url.hostname.endsWith('.workers.dev')
+  ) {
     event.respondWith(
       caches.open(CACHE_DATA).then(async cache => {
         try {
