@@ -169,8 +169,8 @@ function applyTheme(theme) {
   document.documentElement.setAttribute('data-theme', theme);
   localStorage.setItem(LS.theme, theme);
   const isDark = theme === 'dark';
-  $('icon-sun').hidden = !isDark;
-  $('icon-moon').hidden = isDark;
+  $('icon-sun').toggleAttribute('hidden', !isDark);
+  $('icon-moon').toggleAttribute('hidden', isDark);
   updateMapBaseTiles();
   if (state.historyPoints.length) renderCharts();
 }
