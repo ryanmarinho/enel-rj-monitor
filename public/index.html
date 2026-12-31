@@ -133,6 +133,9 @@
               <span id="scope-title">Enel RJ (Concessão Completa)</span>
             </div>
             <div class="scope-actions">
+              <button id="btn-share-scope" class="btn-chip" title="Compartilhar resumo no WhatsApp ou copiar link">
+                <span>📲 Enviar</span>
+              </button>
               <button id="btn-pin-scope" class="btn-chip" hidden title="Fixar este local nos favoritos">
                 <span>★ Fixar</span>
               </button>
@@ -231,16 +234,19 @@
 
           <div class="kpi-footer">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
-            <span>Última atualização Enel: <strong id="kpi-last-update">—</strong></span>
+            <span>Enel: <strong id="kpi-last-update">—</strong></span>
+            <span id="kpi-age-label" class="age-pill"></span>
           </div>
         </section>
 
-        <!-- NEW: Operational Intelligence Card (CHI, Avg/Max Duration, Critical >=6h, Overdue Forecasts, Load/Crew, Weather) -->
+        <!-- NEW: Operational Intelligence Card -->
         <section class="card intel-card">
           <div class="card-header-row">
             <h2 class="section-title">Inteligência Operacional</h2>
-            <span class="hint-micro" id="intel-weather-pill">Clima ao vivo</span>
+            <span class="health-pill" id="health-score-pill">Saúde —</span>
           </div>
+          <div class="health-track"><div class="health-fill" id="health-score-bar" style="width:100%"></div></div>
+          <span class="hint-micro" id="intel-weather-pill" hidden></span>
           <div class="intel-grid">
             <div class="intel-box" title="Clientes-Hora Interrompidos: indicador acumulado de severidade">
               <span class="intel-k">CHI Acumulado</span>
@@ -302,6 +308,15 @@
           </div>
         </section>
 
+        <!-- NEW: Pulso da Rede (Live Changes: Worsening vs Recovering Cities) -->
+        <section class="card pulse-card" id="pulse-card">
+          <div class="card-header-row">
+            <h2 class="section-title">Pulso da Rede (O que mudou agora)</h2>
+            <span class="hint-micro" id="pulse-since">vs coleta anterior</span>
+          </div>
+          <div id="pulse-body" class="pulse-body"></div>
+        </section>
+
         <!-- Interrupted Clients by Duration Bracket -->
         <section class="card buckets-card">
           <div class="card-header-row">
@@ -316,15 +331,26 @@
         <!-- VIEW 1: MAP -->
         <section id="panel-mapa" class="view-panel is-active map-panel">
           <div class="map-toolbar">
-            <button id="btn-map-back" class="map-pill-btn primary" hidden>
-              ← Voltar para todo o RJ
-            </button>
-            <div id="map-breadcrumb" class="map-pill-info">
-              Clique em um município para ver os bairros
+            <div class="map-toolbar-left">
+              <button id="btn-map-back" class="map-pill-btn primary" hidden>
+                ← Voltar RJ
+              </button>
+              <div id="map-breadcrumb" class="map-pill-info">
+                Clique em um município para ver os bairros
+              </div>
             </div>
             <div class="map-toolbar-right">
+              <select id="map-layer-select" class="map-pill-select" aria-label="Camada de cor do mapa">
+                <option value="pct">Cor: % Sem Luz</option>
+                <option value="clients">Cor: Qtd. Sem Luz</option>
+                <option value="crit6h">Cor: Críticas ≥6h</option>
+                <option value="load">Cor: Carga/Equipe</option>
+              </select>
+              <button id="btn-map-hotspots" class="map-pill-btn is-active-pill" title="Mostrar/ocultar os 5 principais focos no mapa">
+                🔥 Focos
+              </button>
               <button id="btn-map-gps" class="map-pill-btn" title="Centralizar na minha localização">
-                📍 Minha localização
+                📍 GPS
               </button>
             </div>
           </div>
@@ -626,6 +652,14 @@
                 <span class="mini-stat-label">Persistência do Diário</span>
                 <strong class="mini-stat-val" id="diary-sync-status">Local + Navegador</strong>
               </div>
+            </div>
+
+            <div class="card emergency-card">
+              <div class="card-header-row">
+                <h3 class="section-title">⚖️ Assistente de Direitos ANEEL (REN 1000/2021)</h3>
+                <button id="btn-copy-aneel-claim" class="btn-outline">📋 Copiar texto p/ Reclamação ANEEL</button>
+              </div>
+              <div id="aneel-rights-summary" class="aneel-rights-box"></div>
             </div>
 
             <div class="card emergency-card">

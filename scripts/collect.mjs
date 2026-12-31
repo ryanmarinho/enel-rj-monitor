@@ -37,11 +37,20 @@ function computeTrends(points, snapshot) {
   }
 
   const munDeltaPrev = {};
+  const worsening = [];
+  const improving = [];
   for (const m of snapshot.municipalities) {
     const prevVal = prev.m?.[m.municipio]?.[0] ?? 0;
     const d = m.clientesSemLuz - prevVal;
-    if (d !== 0) munDeltaPrev[m.municipio] = d;
+    if (d !== 0) {
+      munDeltaPrev[m.municipio] = d;
+      const item = { municipio: m.municipio, delta: d, current: m.clientesSemLuz, pct: m.pctInterrompidos };
+      if (d > 0) worsening.push(item);
+      else improving.push(item);
+    }
   }
+  worsening.sort((a, b) => b.delta - a.delta);
+  improving.sort((a, b) => a.delta - b.delta);
 
   return {
     prevPointAt: prev.t,
@@ -49,7 +58,9 @@ function computeTrends(points, snapshot) {
     deltaOccPrev: snapshot.summary.totalOcorrencias - (prev.oc || 0),
     deltaClients1h: ref1h ? snapshot.summary.clientesInterrompidos - (ref1h.ci || 0) : null,
     deltaOcc1h: ref1h ? snapshot.summary.totalOcorrencias - (ref1h.oc || 0) : null,
-    munDeltaPrev
+    munDeltaPrev,
+    worsening: worsening.slice(0, 6),
+    improving: improving.slice(0, 6)
   };
 }
 

@@ -143,17 +143,28 @@ function computeSqliteTrends(snapshot) {
     const prevMuns = db.prepare('SELECT municipio, clientes_sem_luz FROM municipality_history WHERE snapshot_id = ?').all(prev.id);
     const prevMunMap = new Map(prevMuns.map(r => [r.municipio, r.clientes_sem_luz]));
     const munDeltaPrev = {};
+    const worsening = [];
+    const improving = [];
     for (const m of snapshot.municipalities) {
       const d = m.clientesSemLuz - (prevMunMap.get(m.municipio) || 0);
-      if (d !== 0) munDeltaPrev[m.municipio] = d;
+      if (d !== 0) {
+        munDeltaPrev[m.municipio] = d;
+        const item = { municipio: m.municipio, delta: d, current: m.clientesSemLuz, pct: m.pctInterrompidos };
+        if (d > 0) worsening.push(item);
+        else improving.push(item);
+      }
     }
+    worsening.sort((a, b) => b.delta - a.delta);
+    improving.sort((a, b) => a.delta - b.delta);
     return {
       prevPointAt: prev.collected_at,
       deltaClientsPrev: snapshot.summary.clientesInterrompidos - (prev.clientes_interrompidos || 0),
       deltaOccPrev: snapshot.summary.totalOcorrencias - (prev.total_ocorrencias || 0),
       deltaClients1h: ref1h ? snapshot.summary.clientesInterrompidos - (ref1h.clientes_interrompidos || 0) : null,
       deltaOcc1h: ref1h ? snapshot.summary.totalOcorrencias - (ref1h.total_ocorrencias || 0) : null,
-      munDeltaPrev
+      munDeltaPrev,
+      worsening: worsening.slice(0, 6),
+      improving: improving.slice(0, 6)
     };
   } catch {
     return { prevPointAt: null, deltaClientsPrev: 0, deltaOccPrev: 0, deltaClients1h: null, deltaOcc1h: null, munDeltaPrev: {} };

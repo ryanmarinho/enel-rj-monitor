@@ -185,6 +185,19 @@ function wmoWeatherLabel(code) {
   return 'Instável';
 }
 
+function computeHealthScore({ pct, crit6hRatio, overdueRatio, cliPerCrew, hasInmetAlert }) {
+  let score = 100;
+  score -= Math.min(45, (Number(pct) || 0) * 6.5);
+  score -= Math.min(20, (Number(crit6hRatio) || 0) * 30);
+  score -= Math.min(15, (Number(overdueRatio) || 0) * 25);
+  score -= Math.min(12, Math.max(0, (Number(cliPerCrew) || 0) - 30) * 0.08);
+  if (hasInmetAlert) score -= 8;
+  const clamped = Math.max(0, Math.min(100, Math.round(score)));
+  const level = clamped >= 85 ? 'normal' : clamped >= 65 ? 'atencao' : clamped >= 40 ? 'alerta' : 'critico';
+  const label = clamped >= 85 ? 'Estável' : clamped >= 65 ? 'Atenção' : clamped >= 40 ? 'Alerta' : 'Crítico';
+  return { score: clamped, level, label };
+}
+
 function computeWeatherRisk(rainMm, gustKmh, code, maxRainProb6h, maxGust6h, hasInmetAlert) {
   const c = Number(code) || 0;
   if (c >= 95 || rainMm >= 10 || gustKmh >= 60 || maxGust6h >= 65) return 'critico';
@@ -772,6 +785,13 @@ export async function fetchEnelSnapshot() {
 
     const avgDurH = munOccs.length > 0 ? Number((munDurSum / munOccs.length).toFixed(2)) : 0;
     const clientesPorEquipe = equipesAtivas > 0 ? Math.round(clientesSemLuz / equipesAtivas) : clientesSemLuz;
+    const munHealth = computeHealthScore({
+      pct,
+      crit6hRatio: totalItems > 0 ? munCrit6h / totalItems : 0,
+      overdueRatio: totalItems > 0 ? munAtrasadas / totalItems : 0,
+      cliPerCrew: clientesPorEquipe,
+      hasInmetAlert: false
+    });
 
     // Roll up into RJ macro-region
     regAgg.municipiosTotal++;
@@ -804,6 +824,8 @@ export async function fetchEnelSnapshot() {
       equipesAtivas,
       equipesTotal,
       clientesPorEquipe,
+      healthScore: munHealth.score,
+      healthLevel: munHealth.level,
       chiTotal: Number(munChi.toFixed(1)),
       avgDuracaoH: avgDurH,
       maxDuracaoH: Number(munMaxDur.toFixed(2)),
@@ -843,6 +865,13 @@ export async function fetchEnelSnapshot() {
   const equipesGlobal = Number(meta.totalEquipes) || totalEquipesAtivasMun;
   const pctGlobal = totalClientesAtivos > 0 ? Number(((totalClientesSemLuz / totalClientesAtivos) * 100).toFixed(2)) : 0;
   const avgDurGlobal = globalDurCount > 0 ? Number((globalDurSum / globalDurCount).toFixed(2)) : 0;
+  const globalHealth = computeHealthScore({
+    pct: pctGlobal,
+    crit6hRatio: globalDurCount > 0 ? criticas6hCount / globalDurCount : 0,
+    overdueRatio: globalDurCount > 0 ? previsaoAtrasadas / globalDurCount : 0,
+    cliPerCrew: equipesGlobal > 0 ? totalClientesSemLuz / equipesGlobal : 0,
+    hasInmetAlert: hasRjInmet
+  });
 
   const snapshot = {
     meta: {
@@ -869,6 +898,7 @@ export async function fetchEnelSnapshot() {
       pctProgramadas: totalOcorrencias > 0 ? Number(((totalProgramadas / totalOcorrencias) * 100).toFixed(2)) : 0,
       clientesPorEquipe: equipesGlobal > 0 ? Math.round(totalClientesSemLuz / equipesGlobal) : 0,
       ocorrenciasPorEquipe: equipesGlobal > 0 ? Number((totalOcorrencias / equipesGlobal).toFixed(1)) : 0,
+      health: globalHealth,
       chiTotal: Number(globalChi.toFixed(1)),
       avgDuracaoH: avgDurGlobal,
       maxDuracaoH: Number(globalMaxDur.toFixed(2)),

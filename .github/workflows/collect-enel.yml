@@ -2,8 +2,8 @@ name: Coletar Dados Enel RJ (5 min)
 
 on:
   schedule:
-    # Offset minutes avoid GitHub Actions :00/:05 peak throttling
-    - cron: '2,7,12,17,22,27,32,37,42,47,52,57 * * * *'
+    # Offset every 5 min (avoids :00/:05 peak queue)
+    - cron: '2-59/5 * * * *'
   workflow_dispatch:
 
 permissions:
@@ -19,12 +19,12 @@ jobs:
     timeout-minutes: 4
     steps:
       - name: Checkout main
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           fetch-depth: 1
 
       - name: Setup Node.js 22
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v5
         with:
           node-version: '22'
 
