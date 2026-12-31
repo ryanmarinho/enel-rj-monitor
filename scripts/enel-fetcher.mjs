@@ -282,7 +282,8 @@ async function fetchInmetAlerts() {
           riscos: Array.isArray(a.riscos) ? a.riscos.slice(0, 2) : [],
           instrucoes: Array.isArray(a.instrucoes) ? a.instrucoes.slice(0, 2) : [],
           municipiosCount: rjCities.length,
-          municipiosSample: rjCities.slice(0, 12)
+          municipiosSample: rjCities.slice(0, 12),
+          municipiosAll: rjCities.map(c => normalizeName(c))
         });
       }
     }
@@ -846,6 +847,10 @@ export async function fetchEnelSnapshot() {
   bairrosIndex.sort((a, b) => b.afetados - a.afetados || b.ocorrencias - a.ocorrencias);
   allOccurrences.sort((a, b) => b.a - a.a || b.d - a.d);
 
+  // Top 5 biggest single outages & Top 5 longest-running outages right now
+  const biggestOutages = allOccurrences.slice(0, 5);
+  const longestOutages = allOccurrences.slice().sort((a, b) => b.d - a.d || b.a - a.a).slice(0, 5);
+
   // Finalize macro-regions with weather + climate risk
   const hasRjInmet = (inmet.rjAlerts || []).length > 0;
   const regions = Array.from(regionAggMap.values()).map(r => {
@@ -920,6 +925,10 @@ export async function fetchEnelSnapshot() {
       buckets: globalBuckets
     },
     weatherAlerts: inmet,
+    highlights: {
+      biggestOutages,
+      longestOutages
+    },
     regions,
     causes: Array.from(causesMap.values()).sort((a, b) => b.afetados - a.afetados),
     statuses: Array.from(statusMap.values()).sort((a, b) => b.ocorrencias - a.ocorrencias),

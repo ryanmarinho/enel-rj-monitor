@@ -23,6 +23,7 @@ const RISK_LABEL = {
 const LS = {
   theme: 'enelrj_theme',
   favorites: 'enelrj_favorites_v1',
+  homeFav: 'enelrj_home_fav_v1',
   diary: 'enelrj_diary_v1',
   notify: 'enelrj_notify_v1',
   lastSnap: 'enelrj_last_snapshot_v2',
@@ -89,6 +90,7 @@ const state = {
   snapshot: null,
   occurrences: [],
   historyPoints: [],
+  rawHistory24h: [],
   compareCity: '',
   comparePoints: [],
   historyRange: '24h',
@@ -96,7 +98,9 @@ const state = {
   selectedBairro: null,
   selectedRegionFilter: '',
   favorites: [],
+  homeFavId: '',
   diary: [],
+  lastFetchAt: 0,
   notifyEnabled: false,
   prevFavCounts: new Map(),
   activeTab: 'mapa',
@@ -386,6 +390,7 @@ async function fetchFreshestCloudJson(filename, preferZeroCache = false) {
 async function loadData(forceLive = false) {
   const refreshBtn = $('btn-refresh');
   refreshBtn.classList.add('is-spinning');
+  const prevEnelUpdate = state.snapshot?.meta?.enelLastUpdate || '';
 
   try {
     if (state.mode === 'local-sqlite') {
@@ -414,12 +419,21 @@ async function loadData(forceLive = false) {
     } catch {}
 
     $('status-banner').hidden = true;
+    state.lastFetchAt = Date.now();
     state.nextRefreshAt = Date.now() + POLL_MS;
 
     checkFavoriteAlerts();
     renderAll();
     await loadHistory();
-    if (forceLive) showToast('Dados atualizados!');
+
+    if (forceLive) {
+      const curEnelUpdate = state.snapshot?.meta?.enelLastUpdate || '';
+      if (prevEnelUpdate && curEnelUpdate && prevEnelUpdate === curEnelUpdate) {
+        showToast(`Verificado agora — último boletim Enel continua ${curEnelUpdate}.`);
+      } else {
+        showToast(`Novo boletim Enel RJ carregado (${curEnelUpdate || 'agora'})!`);
+      }
+    }
   } catch (err) {
     console.warn('Erro ao carregar dados:', err);
     if (!state.snapshot) {
@@ -491,6 +505,10 @@ async function loadHistory() {
 
       state.historyPoints = extractSeries(mun);
       state.comparePoints = cmp ? extractSeries(cmp) : [];
+      if (!isLong && Array.isArray(data.points)) {
+        state.rawHistory24h = data.points;
+        renderFavorites();
+      }
     }
     populateCompareCityDropdown();
     renderCharts();
@@ -523,6 +541,7 @@ function populateCompareCityDropdown() {
 async function loadFavorites() {
   try {
     state.favorites = JSON.parse(localStorage.getItem(LS.favorites) || '[]');
+    state.homeFavId = localStorage.getItem(LS.homeFav) || '';
   } catch {
     state.favorites = [];
   }
@@ -1085,6 +1104,34 @@ async function shareCurrentScope() {
   }
 }
 
+function buildCitySparklineSvg(municipio) {
+  const pts = state.rawHistory24h || [];
+  if (pts.length < 2) return '';
+  const vals = pts.slice(-24).map(p => Number(p.m?.[municipio]?.[0] || 0));
+  const max = Math.max(1, ...vals);
+  const min = Math.min(...vals);
+  const span = Math.max(1, max - min);
+  const w = 56, h = 20;
+  const coords = vals.map((v, i) => {
+    const x = (i / Math.max(1, vals.length - 1)) * w;
+    const y = h - 2 - ((v - min) / span) * (h - 4);
+    return `${x.toFixed(1)},${y.toFixed(1)}`;
+  }).join(' ');
+  const rising = vals[vals.length - 1] > vals[0];
+  const color = vals[vals.length - 1] === 0 ? '#16a34a' : rising ? '#dc2626' : '#2563eb';
+  return `<svg class="fav-spark" viewBox="0 0 ${w} ${h}" aria-hidden="true"><polyline fill="none" stroke="${color}" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" points="${coords}"/></svg>`;
+}
+
+function cityHasInmetAlert(municipio) {
+  const alerts = state.snapshot?.weatherAlerts?.rjAlerts || [];
+  if (!alerts.length) return false;
+  const mn = normalize(municipio);
+  return alerts.some(a =>
+    (Array.isArray(a.municipiosAll) && a.municipiosAll.includes(mn)) ||
+    a.municipiosCount >= 90
+  );
+}
+
 function renderFavorites() {
   const list = $('favorites-list');
   $('favorites-hint').hidden = state.favorites.length > 0;
@@ -1093,33 +1140,67 @@ function renderFavorites() {
     return;
   }
 
-  list.innerHTML = state.favorites.map(fav => {
+  const ordered = state.favorites.slice().sort((a, b) => (b.id === state.homeFavId ? 1 : 0) - (a.id === state.homeFavId ? 1 : 0));
+
+  list.innerHTML = ordered.map(fav => {
     const s = getFavoriteLiveStats(fav);
+    const isHome = fav.id === state.homeFavId;
     const label = fav.bairro ? `${fav.bairro}` : fav.municipio;
+    const inmetHit = cityHasInmetAlert(fav.municipio);
     const sub = fav.bairro
       ? `${fav.municipio} • ${s.occ} ocorr.${s.forecast ? ` • Prev: ${s.forecast}` : ''}`
       : `${s.occ} ocorrências ativas`;
+    const spark = buildCitySparklineSvg(fav.municipio);
     return `
-      <div class="fav-item" data-fav-id="${escapeHtml(fav.id)}">
+      <div class="fav-item ${isHome ? 'is-home' : ''}" data-fav-id="${escapeHtml(fav.id)}">
         <div class="fav-left">
           <span class="fav-dot ${s.status}"></span>
           <div style="min-width:0">
-            <div class="fav-name">${escapeHtml(label)}</div>
+            <div class="fav-name">${isHome ? '🏠 ' : ''}${escapeHtml(label)}${inmetHit ? '<span class="fav-inmet-tag">INMET</span>' : ''}</div>
             <div class="fav-sub">${escapeHtml(sub)}</div>
           </div>
         </div>
         <div class="fav-right">
+          ${spark}
           <span class="fav-count ${s.affected > 0 ? 'is-danger' : 'is-ok'}">${s.affected > 0 ? fmtInt(s.affected) : 'OK'}</span>
-          <button class="fav-del" data-del-fav="${escapeHtml(fav.id)}" title="Remover favorito">&times;</button>
+          <div class="fav-actions">
+            <button class="fav-mini-btn ${isHome ? 'is-home-on' : ''}" data-home-fav="${escapeHtml(fav.id)}" title="${isHome ? 'Remover como Minha Casa' : 'Definir como Minha Casa'}">🏠</button>
+            <button class="fav-mini-btn bolt" data-outage-fav="${escapeHtml(fav.id)}" title="Registrar falta de luz aqui agora">⚡</button>
+            <button class="fav-del" data-del-fav="${escapeHtml(fav.id)}" title="Remover favorito">&times;</button>
+          </div>
         </div>
       </div>`;
   }).join('');
 
   list.querySelectorAll('.fav-item').forEach(row => {
     row.addEventListener('click', e => {
-      if (e.target.closest('[data-del-fav]')) return;
+      if (e.target.closest('button')) return;
       const fav = state.favorites.find(f => f.id === row.dataset.favId);
       if (fav) selectLocation(fav.municipio, fav.bairro || null);
+    });
+  });
+
+  list.querySelectorAll('[data-home-fav]').forEach(btn => {
+    btn.addEventListener('click', e => {
+      e.stopPropagation();
+      const id = btn.dataset.homeFav;
+      state.homeFavId = state.homeFavId === id ? '' : id;
+      localStorage.setItem(LS.homeFav, state.homeFavId);
+      renderFavorites();
+      showToast(state.homeFavId ? 'Local definido como 🏠 Minha Casa!' : 'Marcação Minha Casa removida.');
+    });
+  });
+
+  list.querySelectorAll('[data-outage-fav]').forEach(btn => {
+    btn.addEventListener('click', e => {
+      e.stopPropagation();
+      const fav = state.favorites.find(f => f.id === btn.dataset.outageFav);
+      if (!fav) return;
+      $('diary-quick-mun').value = fav.municipio;
+      $('diary-quick-bairro').value = fav.bairro || '';
+      switchTab('diario');
+      const active = state.diary.find(d => !d.ended_at);
+      if (!active) $('btn-start-outage').click();
     });
   });
 
@@ -1128,6 +1209,7 @@ function renderFavorites() {
       e.stopPropagation();
       const id = btn.dataset.delFav;
       state.favorites = state.favorites.filter(f => f.id !== id);
+      if (state.homeFavId === id) { state.homeFavId = ''; localStorage.removeItem(LS.homeFav); }
       localStorage.setItem(LS.favorites, JSON.stringify(state.favorites));
       if (state.mode === 'local-sqlite') {
         fetch(`./api/favorites/${encodeURIComponent(id)}`, { method: 'DELETE' }).catch(() => {});
@@ -1353,11 +1435,34 @@ function setupSearch() {
     });
   }
 
+  function handleAutocompleteKeys(e, dropEl) {
+    if (dropEl.hidden) return;
+    const items = Array.from(dropEl.querySelectorAll('.ac-item'));
+    if (!items.length) return;
+    let cur = items.findIndex(el => el.classList.contains('is-kb-active'));
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      if (cur >= 0) items[cur].classList.remove('is-kb-active');
+      cur = (cur + 1) % items.length;
+      items[cur].classList.add('is-kb-active');
+      items[cur].scrollIntoView({ block: 'nearest' });
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      if (cur >= 0) items[cur].classList.remove('is-kb-active');
+      cur = (cur - 1 + items.length) % items.length;
+      items[cur].classList.add('is-kb-active');
+      items[cur].scrollIntoView({ block: 'nearest' });
+    } else if (e.key === 'Enter') {
+      e.preventDefault();
+      (items[cur >= 0 ? cur : 0])?.click();
+    } else if (e.key === 'Escape') {
+      dropEl.hidden = true;
+    }
+  }
+
   inputMun.addEventListener('focus', () => showMunSuggestions(inputMun.value));
   inputMun.addEventListener('input', () => showMunSuggestions(inputMun.value));
-  inputMun.addEventListener('keydown', e => {
-    if (e.key === 'Enter') { const first = dropMun.querySelector('.ac-item'); if (first) first.click(); }
-  });
+  inputMun.addEventListener('keydown', e => handleAutocompleteKeys(e, dropMun));
   $('btn-search-municipio').addEventListener('click', () => {
     const first = dropMun.querySelector('.ac-item');
     if (first) first.click(); else showMunSuggestions(inputMun.value);
@@ -1366,9 +1471,7 @@ function setupSearch() {
 
   inputBai.addEventListener('focus', () => showBairroSuggestions(inputBai.value));
   inputBai.addEventListener('input', () => showBairroSuggestions(inputBai.value));
-  inputBai.addEventListener('keydown', e => {
-    if (e.key === 'Enter') { const first = dropBai.querySelector('.ac-item'); if (first) first.click(); }
-  });
+  inputBai.addEventListener('keydown', e => handleAutocompleteKeys(e, dropBai));
   $('btn-search-bairro').addEventListener('click', () => {
     const first = dropBai.querySelector('.ac-item');
     if (first) first.click(); else showBairroSuggestions(inputBai.value);
@@ -1436,6 +1539,9 @@ function initMap() {
     attribution: '&copy; OpenStreetMap | Dados: Enel RJ',
     maxZoom: 19
   }).addTo(state.map);
+  state.map.on('zoomend', () => {
+    if (state.showHotspots && !state.bairrosLayer) renderHotspotMarkers();
+  });
   loadMunicipiosGeo();
 }
 
@@ -1471,10 +1577,41 @@ function renderHotspotMarkers() {
     .filter(m => m.clientesSemLuz > 0 && Array.isArray(m.center))
     .slice(0, 5);
 
+  // Pixel-space collision avoidance so nearby cities (e.g., Niteroi, Sao Goncalo, Marica) never overlap
+  const placed = [];
+  const offsets = [
+    [0, 0],
+    [0, -28],
+    [0, 28],
+    [95, -24],
+    [-95, -24],
+    [95, 24],
+    [-95, 24],
+    [0, -54],
+    [0, 54]
+  ];
+
   const markers = top5.map(m => {
+    const labelText = `${m.municipio} • ${fmtCompactInt(m.clientesSemLuz)}`;
+    const estW = Math.max(92, labelText.length * 6.8 + 26);
+    const estH = 24;
+    const basePt = state.map.latLngToContainerPoint(m.center);
+
+    let chosenOff = [0, 0];
+    for (const [dx, dy] of offsets) {
+      const box = { x1: basePt.x + dx - estW / 2, y1: basePt.y + dy - estH / 2, x2: basePt.x + dx + estW / 2, y2: basePt.y + dy + estH / 2 };
+      const collides = placed.some(b => !(box.x2 + 4 < b.x1 || box.x1 - 4 > b.x2 || box.y2 + 4 < b.y1 || box.y1 - 4 > b.y2));
+      if (!collides) {
+        chosenOff = [dx, dy];
+        placed.push(box);
+        break;
+      }
+    }
+
+    const [dx, dy] = chosenOff;
     const icon = L.divIcon({
       className: 'hotspot-marker',
-      html: `<div class="hotspot-tag"><span class="hotspot-pulse"></span><span>${escapeHtml(m.municipio)} • ${fmtCompactInt(m.clientesSemLuz)}</span></div>`,
+      html: `<div class="hotspot-tag" style="transform:translate(calc(-50% + ${dx}px), calc(-50% + ${dy}px))"><span class="hotspot-pulse"></span><span>${escapeHtml(labelText)}</span></div>`,
       iconSize: [0, 0]
     });
     const mk = L.marker(m.center, { icon, interactive: true });
@@ -1993,74 +2130,77 @@ function renderCharts() {
     );
   }
 
-  if (state.chartTimeline) state.chartTimeline.destroy();
-  state.chartTimeline = new Chart($('chart-timeline'), {
-    type: 'line',
-    data: { labels, datasets },
-    options: {
-      responsive: true,
-      maintainAspectRatio: false,
-      interaction: { mode: 'index', intersect: false },
-      plugins: { legend: { labels: { color: tickColor, usePointStyle: true } } },
-      scales: {
-        x: { ticks: { color: tickColor, maxTicksLimit: 8 }, grid: { color: gridColor } },
-        y: { position: 'left', beginAtZero: true, ticks: { color: tickColor }, grid: { color: gridColor } },
-        y1: { position: 'right', beginAtZero: true, ticks: { color: tickColor }, grid: { drawOnChartArea: false } }
-      }
+  const timelineOpts = {
+    responsive: true,
+    maintainAspectRatio: false,
+    interaction: { mode: 'index', intersect: false },
+    plugins: { legend: { labels: { color: tickColor, usePointStyle: true } } },
+    scales: {
+      x: { ticks: { color: tickColor, maxTicksLimit: 8 }, grid: { color: gridColor } },
+      y: { position: 'left', beginAtZero: true, ticks: { color: tickColor }, grid: { color: gridColor } },
+      y1: { position: 'right', beginAtZero: true, ticks: { color: tickColor }, grid: { drawOnChartArea: false } }
     }
-  });
+  };
+  if (state.chartTimeline) {
+    state.chartTimeline.data.labels = labels;
+    state.chartTimeline.data.datasets = datasets;
+    state.chartTimeline.options = timelineOpts;
+    state.chartTimeline.update('none');
+  } else {
+    state.chartTimeline = new Chart($('chart-timeline'), {
+      type: 'line',
+      data: { labels, datasets },
+      options: timelineOpts
+    });
+  }
 
-  // Top 10 municipalities bar chart
+  // Top 10 municipalities bar chart (flicker-free in-place update)
   const top10 = state.snapshot.municipalities.slice(0, 10);
-  if (state.chartTopCities) state.chartTopCities.destroy();
-  state.chartTopCities = new Chart($('chart-top-cities'), {
-    type: 'bar',
-    data: {
-      labels: top10.map(m => m.municipio),
-      datasets: [{
-        label: 'Clientes sem luz',
-        data: top10.map(m => m.clientesSemLuz),
-        backgroundColor: top10.map(m => colorForPct(m.pctInterrompidos)),
-        borderRadius: 6
-      }]
-    },
-    options: {
-      indexAxis: 'y',
-      responsive: true,
-      maintainAspectRatio: false,
-      plugins: { legend: { display: false } },
-      scales: {
-        x: { beginAtZero: true, ticks: { color: tickColor }, grid: { color: gridColor } },
-        y: { ticks: { color: tickColor, font: { size: 11 } }, grid: { display: false } }
-      }
+  const top10Data = {
+    labels: top10.map(m => m.municipio),
+    datasets: [{
+      label: 'Clientes sem luz',
+      data: top10.map(m => m.clientesSemLuz),
+      backgroundColor: top10.map(m => colorForPct(m.pctInterrompidos)),
+      borderRadius: 6
+    }]
+  };
+  const hBarOpts = {
+    indexAxis: 'y',
+    responsive: true,
+    maintainAspectRatio: false,
+    plugins: { legend: { display: false } },
+    scales: {
+      x: { beginAtZero: true, ticks: { color: tickColor }, grid: { color: gridColor } },
+      y: { ticks: { color: tickColor, font: { size: 11 } }, grid: { display: false } }
     }
-  });
+  };
+  if (state.chartTopCities) {
+    state.chartTopCities.data = top10Data;
+    state.chartTopCities.options = hBarOpts;
+    state.chartTopCities.update('none');
+  } else {
+    state.chartTopCities = new Chart($('chart-top-cities'), { type: 'bar', data: top10Data, options: hBarOpts });
+  }
 
-  // Macro-Regions chart
+  // Macro-Regions chart (flicker-free in-place update)
   const regs = state.snapshot.regions || [];
-  if (state.chartRegions) state.chartRegions.destroy();
-  state.chartRegions = new Chart($('chart-regions'), {
-    type: 'bar',
-    data: {
-      labels: regs.map(r => r.name),
-      datasets: [{
-        label: 'Clientes sem luz',
-        data: regs.map(r => r.clientesSemLuz),
-        backgroundColor: regs.map(r => colorForPct(r.pctInterrompidos)),
-        borderRadius: 6
-      }]
-    },
-    options: {
-      indexAxis: 'y',
-      responsive: true,
-      maintainAspectRatio: false,
-      plugins: { legend: { display: false } },
-      scales: {
-        x: { beginAtZero: true, ticks: { color: tickColor }, grid: { color: gridColor } },
-        y: { ticks: { color: tickColor, font: { size: 11 } }, grid: { display: false } }
-      }
-    }
-  });
+  const regData = {
+    labels: regs.map(r => r.name),
+    datasets: [{
+      label: 'Clientes sem luz',
+      data: regs.map(r => r.clientesSemLuz),
+      backgroundColor: regs.map(r => colorForPct(r.pctInterrompidos)),
+      borderRadius: 6
+    }]
+  };
+  if (state.chartRegions) {
+    state.chartRegions.data = regData;
+    state.chartRegions.options = hBarOpts;
+    state.chartRegions.update('none');
+  } else {
+    state.chartRegions = new Chart($('chart-regions'), { type: 'bar', data: regData, options: hBarOpts });
+  }
 
   // Causes, Status & Forecast compliance 3-col breakdown
   const causes = (state.snapshot.causes || []).slice(0, 5);
@@ -2103,6 +2243,45 @@ function renderCharts() {
         <div class="bd-bar"><div class="bd-fill" style="width:${Math.max(4, Math.round(((prev.semPrevisao || 0) / maxPrev) * 100))}%;background:#64748b"></div></div>
       </div>
     </div>`;
+
+  renderHighlights();
+}
+
+function renderHighlights() {
+  const bigEl = $('highlights-biggest');
+  const longEl = $('highlights-longest');
+  if (!bigEl || !longEl) return;
+
+  const biggest = state.snapshot?.highlights?.biggestOutages || state.occurrences.slice(0, 5);
+  const longest = state.snapshot?.highlights?.longestOutages || state.occurrences.slice().sort((a, b) => b.d - a.d).slice(0, 5);
+
+  const renderList = (el, items, mode) => {
+    if (!items.length) {
+      el.innerHTML = '<div class="fav-empty">Sem ocorrências ativas no momento.</div>';
+      return;
+    }
+    el.innerHTML = items.map(o => `
+      <button class="hl-row" data-hl-mun="${escapeHtml(o.m)}" data-hl-bai="${escapeHtml(o.b)}">
+        <div class="hl-main">
+          <div class="hl-title">${escapeHtml(o.b)} • ${escapeHtml(o.m)}</div>
+          <div class="hl-sub">${escapeHtml(o.st)}${o.pr ? ` • Prev: ${escapeHtml(o.pr)}` : ''} • #${escapeHtml(o.n)}</div>
+        </div>
+        <div class="hl-stat">
+          <strong>${mode === 'big' ? fmtInt(o.a) : fmtHours(o.d)}</strong>
+          <span>${mode === 'big' ? fmtHours(o.d) : `${fmtInt(o.a)} afetados`}</span>
+        </div>
+      </button>`).join('');
+
+    el.querySelectorAll('.hl-row').forEach(btn => {
+      btn.addEventListener('click', () => {
+        selectLocation(btn.dataset.hlMun, btn.dataset.hlBai);
+        switchTab('mapa');
+      });
+    });
+  };
+
+  renderList(bigEl, biggest, 'big');
+  renderList(longEl, longest, 'long');
 }
 
 /* ========================================================================== */
@@ -2309,6 +2488,8 @@ function switchTab(tab) {
     p.classList.toggle('is-active', p.id === `panel-${tab}`);
   });
   switchMobileTab(tab);
+  const activePanel = tab === 'resumo' ? $('panel-resumo') : $(`panel-${tab}`);
+  if (activePanel && activePanel.scrollTo) activePanel.scrollTo({ top: 0, behavior: 'instant' });
   if (tab === 'mapa' && state.map) setTimeout(() => state.map.invalidateSize(), 80);
   if (tab === 'historico') renderCharts();
   if (tab === 'cidades') renderRegionsAndCities();
@@ -2323,6 +2504,8 @@ function switchMobileTab(tab) {
   document.querySelectorAll('.main-content .view-panel').forEach(p => {
     p.classList.toggle('is-mobile-active', p.id === `panel-${tab}`);
   });
+  const activePanel = tab === 'resumo' ? $('panel-resumo') : $(`panel-${tab}`);
+  if (activePanel && activePanel.scrollTo) activePanel.scrollTo({ top: 0, behavior: 'instant' });
   if (tab === 'mapa' && state.map) setTimeout(() => state.map.invalidateSize(), 80);
   if (tab === 'historico') renderCharts();
   if (tab === 'cidades') renderRegionsAndCities();
@@ -2601,6 +2784,23 @@ function bindEvents() {
     e.target.value = '';
   });
 
+  // Keyboard shortcuts: / or Ctrl+K focuses search, R refreshes
+  document.addEventListener('keydown', e => {
+    const tag = document.activeElement?.tagName;
+    const isTyping = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+      e.preventDefault();
+      $('input-municipio').focus();
+      $('input-municipio').select();
+    } else if (!isTyping && e.key === '/') {
+      e.preventDefault();
+      $('input-municipio').focus();
+    } else if (!isTyping && e.key.toLowerCase() === 'r' && !e.ctrlKey && !e.metaKey) {
+      e.preventDefault();
+      loadData(true);
+    }
+  });
+
   setInterval(() => {
     const remain = Math.max(0, state.nextRefreshAt - Date.now());
     const m = Math.floor(remain / 60000);
@@ -2613,14 +2813,16 @@ function bindEvents() {
       $('diary-live-timer').textContent = fmtDurationMs(Date.now() - Date.parse(active.started_at));
     }
 
-    if (remain === 0) {
+    // Battery/4G friendly: pause polling while screen is locked / tab hidden
+    if (remain === 0 && !document.hidden) {
       state.nextRefreshAt = Date.now() + POLL_MS;
       loadData(false);
     }
   }, 1000);
 
+  // Instant catch-up when returning to the app / unlocking Android screen
   document.addEventListener('visibilitychange', () => {
-    if (!document.hidden && state.nextRefreshAt <= Date.now() + 30000) {
+    if (!document.hidden && (Date.now() - state.lastFetchAt) >= 4 * 60 * 1000) {
       loadData(false);
     }
   });
