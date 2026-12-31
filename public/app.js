@@ -1581,37 +1581,41 @@ function renderHotspotMarkers() {
   const placed = [];
   const offsets = [
     [0, 0],
-    [0, -28],
-    [0, 28],
-    [95, -24],
-    [-95, -24],
-    [95, 24],
-    [-95, 24],
-    [0, -54],
-    [0, 54]
+    [0, -34],
+    [0, 34],
+    [115, -30],
+    [-115, -30],
+    [115, 30],
+    [-115, 30],
+    [0, -68],
+    [0, 68],
+    [140, 0],
+    [-140, 0]
   ];
 
   const markers = top5.map(m => {
     const labelText = `${m.municipio} • ${fmtCompactInt(m.clientesSemLuz)}`;
-    const estW = Math.max(92, labelText.length * 6.8 + 26);
-    const estH = 24;
+    const estW = Math.max(120, labelText.length * 8 + 38);
+    const estH = 30;
     const basePt = state.map.latLngToContainerPoint(m.center);
 
     let chosenOff = [0, 0];
+    let chosenBox = { x1: basePt.x - estW / 2, y1: basePt.y - estH / 2, x2: basePt.x + estW / 2, y2: basePt.y + estH / 2 };
     for (const [dx, dy] of offsets) {
       const box = { x1: basePt.x + dx - estW / 2, y1: basePt.y + dy - estH / 2, x2: basePt.x + dx + estW / 2, y2: basePt.y + dy + estH / 2 };
-      const collides = placed.some(b => !(box.x2 + 4 < b.x1 || box.x1 - 4 > b.x2 || box.y2 + 4 < b.y1 || box.y1 - 4 > b.y2));
+      const collides = placed.some(b => !(box.x2 + 6 < b.x1 || box.x1 - 6 > b.x2 || box.y2 + 6 < b.y1 || box.y1 - 6 > b.y2));
       if (!collides) {
         chosenOff = [dx, dy];
-        placed.push(box);
+        chosenBox = box;
         break;
       }
     }
+    placed.push(chosenBox);
 
     const [dx, dy] = chosenOff;
     const icon = L.divIcon({
       className: 'hotspot-marker',
-      html: `<div class="hotspot-tag" style="transform:translate(calc(-50% + ${dx}px), calc(-50% + ${dy}px))"><span class="hotspot-pulse"></span><span>${escapeHtml(labelText)}</span></div>`,
+      html: `<div class="hotspot-tag" style="position:relative;left:${dx}px;top:${dy}px"><span class="hotspot-pulse"></span><span>${escapeHtml(labelText)}</span></div>`,
       iconSize: [0, 0]
     });
     const mk = L.marker(m.center, { icon, interactive: true });
@@ -2794,7 +2798,8 @@ function bindEvents() {
       $('input-municipio').select();
     } else if (!isTyping && e.key === '/') {
       e.preventDefault();
-      $('input-municipio').focus();
+      e.stopPropagation();
+      requestAnimationFrame(() => $('input-municipio').focus());
     } else if (!isTyping && e.key.toLowerCase() === 'r' && !e.ctrlKey && !e.metaKey) {
       e.preventDefault();
       loadData(true);
