@@ -211,12 +211,6 @@ function persistSnapshot(snapshot, occurrences) {
   latestSnapshot = snapshot;
   latestOccurrences = occPayload;
   lastPollAt = Date.now();
-
-  // Also mirror to public/data for static fallback consistency
-  try {
-    fs.writeFileSync(path.join(PUBLIC_DATA_DIR, 'latest.json'), payloadStr);
-    fs.writeFileSync(path.join(PUBLIC_DATA_DIR, 'occurrences.json'), occStr);
-  } catch {}
 }
 
 async function runCollection(reason = 'scheduled') {
