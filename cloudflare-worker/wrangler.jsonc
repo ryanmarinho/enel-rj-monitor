@@ -1,0 +1,29 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "enel-rj-monitor",
+  "main": "worker.mjs",
+  "compatibility_date": "2026-12-31",
+  "workers_dev": true,
+  "observability": {
+    "enabled": true,
+    "logs": {
+      "enabled": true,
+      "invocation_logs": true,
+      "persist": true
+    },
+    "traces": {
+      "enabled": true,
+      "persist": true
+    }
+  },
+  "triggers": {
+    "crons": ["*/5 * * * *"]
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "enel-rj-db",
+      "database_id": "c4f039cd-46da-40b6-a488-fab1b2ed35da"
+    }
+  ]
+}
