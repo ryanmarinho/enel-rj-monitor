@@ -960,6 +960,76 @@ button, input, select {
 }
 .kpi-footer svg { width: 15px; height: 15px; color: var(--primary); flex-shrink: 0; }
 .kpi-footer strong { color: var(--text); font-variant-numeric: tabular-nums; }
+.kpi-footer-times {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+.kpi-footer-sub {
+  font-size: 10.5px;
+  color: var(--text-muted);
+}
+.pulse-velocity {
+  font-size: 12px;
+  font-weight: 700;
+  padding: 6px 10px;
+  border-radius: 10px;
+  margin-bottom: 8px;
+  font-variant-numeric: tabular-nums;
+}
+.pulse-velocity.is-recovering { background: var(--success-soft); color: var(--success); }
+.pulse-velocity.is-worsening { background: var(--danger-soft); color: var(--danger); }
+
+.map-pill-btn.is-radar-on {
+  background: var(--primary-soft);
+  border-color: var(--primary);
+  color: var(--primary);
+}
+.radar-controls {
+  position: absolute;
+  left: 50%;
+  bottom: 24px;
+  transform: translateX(-50%);
+  z-index: 460;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 6px 12px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  box-shadow: var(--shadow);
+  backdrop-filter: blur(8px);
+}
+.radar-play-btn {
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  border: none;
+  background: var(--primary);
+  color: #fff;
+  font-size: 12px;
+  cursor: pointer;
+  display: grid;
+  place-items: center;
+}
+.radar-slider { width: 120px; accent-color: var(--primary); cursor: pointer; }
+.radar-time { font-size: 12px; font-weight: 800; font-variant-numeric: tabular-nums; min-width: 44px; text-align: right; }
+
+.hist-compare-controls {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.compare-select {
+  height: 32px;
+  width: auto;
+  min-width: 175px;
+  font-size: 12px;
+  padding: 0 10px;
+}
 .age-pill {
   margin-left: auto;
   font-size: 10.5px;
@@ -1813,6 +1883,8 @@ button, input, select {
 
   .leaflet-bottom.leaflet-left { margin-bottom: 66px; }
   .leaflet-control-attribution { display: none; }
+  .radar-controls { bottom: 66px; padding: 5px 10px; }
+  .radar-slider { width: 80px; }
 
   .map-legend-card {
     right: 8px;

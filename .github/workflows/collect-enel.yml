@@ -1,9 +1,10 @@
-name: Coletar Dados Enel RJ (5 min)
+name: Coletar Dados Enel RJ (Nuvem 24/7)
 
 on:
   schedule:
-    # Offset every 5 min (avoids :00/:05 peak queue)
-    - cron: '2-59/5 * * * *'
+    # Alinhado logo após o ciclo de ~15 min da Enel RJ (:01, :15, :31, :45)
+    # e dentro do intervalo recomendado pelo GitHub Actions para evitar descarte na fila
+    - cron: '7,22,37,52 * * * *'
   workflow_dispatch:
 
 permissions:

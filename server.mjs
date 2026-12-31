@@ -139,7 +139,7 @@ function computeSqliteTrends(snapshot) {
       return { prevPointAt: null, deltaClientsPrev: 0, deltaOccPrev: 0, deltaClients1h: null, deltaOcc1h: null, munDeltaPrev: {} };
     }
     const cutoff1h = new Date(Date.parse(snapshot.meta.collectedAt) - 55 * 60 * 1000).toISOString();
-    const ref1h = db.prepare('SELECT clientes_interrompidos, total_ocorrencias FROM snapshots WHERE collected_at <= ? ORDER BY collected_at DESC LIMIT 1').get(cutoff1h);
+    const ref1h = db.prepare('SELECT collected_at, clientes_interrompidos, total_ocorrencias FROM snapshots WHERE collected_at <= ? ORDER BY collected_at DESC LIMIT 1').get(cutoff1h);
     const prevMuns = db.prepare('SELECT municipio, clientes_sem_luz FROM municipality_history WHERE snapshot_id = ?').all(prev.id);
     const prevMunMap = new Map(prevMuns.map(r => [r.municipio, r.clientes_sem_luz]));
     const munDeltaPrev = {};
@@ -156,12 +156,21 @@ function computeSqliteTrends(snapshot) {
     }
     worsening.sort((a, b) => b.delta - a.delta);
     improving.sort((a, b) => a.delta - b.delta);
+    let velocityPerHour = null;
+    if (ref1h) {
+      const dtH = (Date.parse(snapshot.meta.collectedAt) - Date.parse(ref1h.collected_at || cutoff1h)) / 3600000;
+      if (dtH >= 0.25) velocityPerHour = Math.round((snapshot.summary.clientesInterrompidos - (ref1h.clientes_interrompidos || 0)) / dtH);
+    } else {
+      const dtH = (Date.parse(snapshot.meta.collectedAt) - Date.parse(prev.collected_at)) / 3600000;
+      if (dtH >= 0.08) velocityPerHour = Math.round((snapshot.summary.clientesInterrompidos - (prev.clientes_interrompidos || 0)) / dtH);
+    }
     return {
       prevPointAt: prev.collected_at,
       deltaClientsPrev: snapshot.summary.clientesInterrompidos - (prev.clientes_interrompidos || 0),
       deltaOccPrev: snapshot.summary.totalOcorrencias - (prev.total_ocorrencias || 0),
       deltaClients1h: ref1h ? snapshot.summary.clientesInterrompidos - (ref1h.clientes_interrompidos || 0) : null,
       deltaOcc1h: ref1h ? snapshot.summary.totalOcorrencias - (ref1h.total_ocorrencias || 0) : null,
+      velocityPerHour,
       munDeltaPrev,
       worsening: worsening.slice(0, 6),
       improving: improving.slice(0, 6)

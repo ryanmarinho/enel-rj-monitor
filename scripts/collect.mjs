@@ -52,12 +52,26 @@ function computeTrends(points, snapshot) {
   worsening.sort((a, b) => b.delta - a.delta);
   improving.sort((a, b) => a.delta - b.delta);
 
+  let velocityPerHour = null;
+  if (ref1h) {
+    const dtH = (nowMs - Date.parse(ref1h.t)) / 3600000;
+    if (dtH >= 0.25) {
+      velocityPerHour = Math.round((snapshot.summary.clientesInterrompidos - (ref1h.ci || 0)) / dtH);
+    }
+  } else {
+    const dtH = (nowMs - Date.parse(prev.t)) / 3600000;
+    if (dtH >= 0.08) {
+      velocityPerHour = Math.round((snapshot.summary.clientesInterrompidos - (prev.ci || 0)) / dtH);
+    }
+  }
+
   return {
     prevPointAt: prev.t,
     deltaClientsPrev: snapshot.summary.clientesInterrompidos - (prev.ci || 0),
     deltaOccPrev: snapshot.summary.totalOcorrencias - (prev.oc || 0),
     deltaClients1h: ref1h ? snapshot.summary.clientesInterrompidos - (ref1h.ci || 0) : null,
     deltaOcc1h: ref1h ? snapshot.summary.totalOcorrencias - (ref1h.oc || 0) : null,
+    velocityPerHour,
     munDeltaPrev,
     worsening: worsening.slice(0, 6),
     improving: improving.slice(0, 6)

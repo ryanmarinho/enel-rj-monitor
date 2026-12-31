@@ -89,6 +89,8 @@ const state = {
   snapshot: null,
   occurrences: [],
   historyPoints: [],
+  compareCity: '',
+  comparePoints: [],
   historyRange: '24h',
   selectedMunicipio: null,
   selectedBairro: null,
@@ -104,6 +106,12 @@ const state = {
   citiesFilters: { q: '', region: '', sort: 'semLuz', onlyAffected: false },
   mapLayerMode: 'pct',
   showHotspots: true,
+  radarOn: false,
+  radarHost: '',
+  radarFrames: [],
+  radarIdx: 0,
+  radarLayer: null,
+  radarTimer: null,
   nextRefreshAt: Date.now() + POLL_MS,
   map: null,
   baseTiles: null,
@@ -277,7 +285,15 @@ function applyTheme(theme) {
 
 function registerPwa() {
   if ('serviceWorker' in navigator) {
-    navigator.serviceWorker.register('./sw.js').catch(() => {});
+    let reloading = false;
+    navigator.serviceWorker.addEventListener('controllerchange', () => {
+      if (reloading) return;
+      reloading = true;
+      location.reload();
+    });
+    navigator.serviceWorker.register('./sw.js').then(reg => {
+      reg.update().catch(() => {});
+    }).catch(() => {});
   }
   window.addEventListener('beforeinstallprompt', e => {
     e.preventDefault();
@@ -344,13 +360,14 @@ function updateLiveBadge(text, kind) {
   $('mode-label').textContent = text;
 }
 
-async function fetchFreshestCloudJson(filename, bypassCdn = false) {
+async function fetchFreshestCloudJson(filename, preferZeroCache = false) {
   const bust = `?t=${Date.now()}`;
   const requests = [
     fetchJsonWithTimeout(`${CLOUD_RAW_BASE}/${filename}${bust}`, 10000),
     fetchJsonWithTimeout(`./data/${filename}${bust}`, 10000)
   ];
-  if (bypassCdn) {
+  // Use GitHub Contents Raw API (60s cache vs 300s Fastly CDN) for latest.json or manual refresh
+  if (preferZeroCache || filename === 'latest.json') {
     requests.unshift(
       fetchJsonWithTimeout(
         `https://api.github.com/repos/ryanmarinho/enel-rj-monitor/contents/${filename}?ref=data`,
@@ -428,46 +445,75 @@ async function loadData(forceLive = false) {
 async function loadHistory() {
   const range = state.historyRange;
   const mun = state.selectedMunicipio || '';
+  const cmp = state.compareCity || '';
 
   try {
     if (state.mode === 'local-sqlite') {
-      const params = new URLSearchParams({ range });
-      if (mun) params.set('municipio', mun);
-      const data = await fetchJsonWithTimeout(`./api/history?${params}`, 10000);
-      state.historyPoints = data.points || [];
+      const p1 = new URLSearchParams({ range });
+      if (mun) p1.set('municipio', mun);
+      const reqs = [fetchJsonWithTimeout(`./api/history?${p1}`, 10000)];
+      if (cmp) {
+        const p2 = new URLSearchParams({ range, municipio: cmp });
+        reqs.push(fetchJsonWithTimeout(`./api/history?${p2}`, 10000));
+      }
+      const [d1, d2] = await Promise.all(reqs);
+      state.historyPoints = d1.points || [];
+      state.comparePoints = d2 ? (d2.points || []) : [];
     } else {
       const isLong = range === '7d' || range === '30d';
       const file = isLong ? 'history-daily.json' : 'history-24h.json';
-      const data = await fetchFreshestCloudJson(file);
+      const data = await fetchFreshestCloudJson(file, false);
       const cutoffHours = { '6h': 6, '24h': 24, '48h': 48, '7d': 24 * 7, '30d': 24 * 30 }[range] || 24;
       const since = Date.now() - cutoffHours * 3600 * 1000;
 
-      if (isLong) {
-        state.historyPoints = (data.hours || [])
-          .filter(h => Date.parse(`${h.h}:00:00.000Z`) >= since)
-          .map(h => {
-            if (mun) {
-              const mData = h.m?.[mun] || [0, 0, 0];
-              return { t: `${h.h}:00:00.000Z`, ci: mData[0], oc: mData[1], eq: mData[2] };
-            }
-            return { t: `${h.h}:00:00.000Z`, ci: h.ciMax, oc: h.ocMax, eq: h.eqMax };
-          });
-      } else {
-        state.historyPoints = (data.points || [])
+      const extractSeries = (cityName) => {
+        if (isLong) {
+          return (data.hours || [])
+            .filter(h => Date.parse(`${h.h}:00:00.000Z`) >= since)
+            .map(h => {
+              if (cityName) {
+                const mData = h.m?.[cityName] || [0, 0, 0];
+                return { t: `${h.h}:00:00.000Z`, ci: mData[0], oc: mData[1], eq: mData[2] };
+              }
+              return { t: `${h.h}:00:00.000Z`, ci: h.ciMax, oc: h.ocMax, eq: h.eqMax };
+            });
+        }
+        return (data.points || [])
           .filter(p => Date.parse(p.t) >= since)
           .map(p => {
-            if (mun) {
-              const mData = p.m?.[mun] || [0, 0, 0];
+            if (cityName) {
+              const mData = p.m?.[cityName] || [0, 0, 0];
               return { t: p.t, ci: mData[0], oc: mData[1], eq: mData[2] };
             }
             return { t: p.t, ci: p.ci, oc: p.oc, eq: p.eq };
           });
-      }
+      };
+
+      state.historyPoints = extractSeries(mun);
+      state.comparePoints = cmp ? extractSeries(cmp) : [];
     }
+    populateCompareCityDropdown();
     renderCharts();
   } catch (err) {
     console.warn('Falha ao carregar histórico:', err);
   }
+}
+
+function populateCompareCityDropdown() {
+  const sel = $('hist-compare-city');
+  if (!sel || !state.snapshot) return;
+  if (sel.options.length > 1) {
+    sel.value = state.compareCity;
+    return;
+  }
+  const sorted = state.snapshot.municipalities.slice().sort((a, b) => a.municipio.localeCompare(b.municipio, 'pt-BR'));
+  for (const m of sorted) {
+    const opt = document.createElement('option');
+    opt.value = m.municipio;
+    opt.textContent = m.municipio;
+    sel.appendChild(opt);
+  }
+  sel.value = state.compareCity;
 }
 
 /* ========================================================================== */
@@ -931,20 +977,40 @@ function renderKpis() {
 function updateDataAgeBadge() {
   const iso = state.snapshot?.meta?.collectedAt;
   const el = $('kpi-age-label');
+  const sub = $('kpi-collected-sub');
   if (!el || !iso) return;
   const ageMin = Math.max(0, Math.round((Date.now() - Date.parse(iso)) / 60000));
   el.textContent = fmtRelativeAge(iso);
-  el.classList.toggle('is-stale', ageMin >= 20);
+  el.classList.toggle('is-stale', ageMin >= 15);
+  if (sub) {
+    const tStr = new Date(iso).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
+    sub.textContent = `Verificado às ${tStr} (Enel atualiza a cada ~15 min)`;
+  }
 }
 
 function renderPulseCard() {
   const tr = state.snapshot?.trends;
   const body = $('pulse-body');
+  const velEl = $('pulse-velocity');
   if (!body) return;
 
   const worsening = tr?.worsening || [];
   const improving = tr?.improving || [];
   $('pulse-since').textContent = tr?.prevPointAt ? `vs ${fmtRelativeAge(tr.prevPointAt)}` : 'coleta inicial';
+
+  if (velEl) {
+    const v = tr?.velocityPerHour;
+    if (v !== null && v !== undefined && v !== 0) {
+      const recovering = v < 0;
+      velEl.hidden = false;
+      velEl.className = `pulse-velocity ${recovering ? 'is-recovering' : 'is-worsening'}`;
+      velEl.textContent = recovering
+        ? `⚡ Velocidade: ${fmtInt(Math.abs(v))} clientes/hora restabelecendo`
+        : `⚠️ Velocidade: +${fmtInt(v)} clientes/hora entrando sem luz`;
+    } else {
+      velEl.hidden = true;
+    }
+  }
 
   if (!worsening.length && !improving.length) {
     body.innerHTML = '<div class="fav-empty">Rede estável sem variação relevante de clientes sem luz em relação à coleta anterior.</div>';
@@ -1562,6 +1628,77 @@ function resetMapToState() {
   state.map.setView([-22.15, -42.85], 8);
 }
 
+function stopRadarAnimation() {
+  if (state.radarTimer) {
+    clearInterval(state.radarTimer);
+    state.radarTimer = null;
+  }
+  const btn = $('btn-radar-play');
+  if (btn) btn.textContent = '▶';
+}
+
+function showRadarFrame(idx) {
+  if (!state.map || !state.radarFrames.length) return;
+  const i = Math.max(0, Math.min(state.radarFrames.length - 1, idx));
+  state.radarIdx = i;
+  const frame = state.radarFrames[i];
+  const url = `${state.radarHost}${frame.path}/256/{z}/{x}/{y}/2/1_1.png`;
+  if (state.radarLayer) state.map.removeLayer(state.radarLayer);
+  state.radarLayer = L.tileLayer(url, { opacity: 0.58, zIndex: 350, maxNativeZoom: 7, maxZoom: 17 }).addTo(state.map);
+
+  const slider = $('radar-slider');
+  if (slider) {
+    slider.max = String(state.radarFrames.length - 1);
+    slider.value = String(i);
+  }
+  const tEl = $('radar-time');
+  if (tEl) {
+    tEl.textContent = new Date(frame.time * 1000).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
+  }
+}
+
+async function toggleRainRadar() {
+  const btn = $('btn-map-radar');
+  const ctrls = $('radar-controls');
+  if (state.radarOn) {
+    state.radarOn = false;
+    stopRadarAnimation();
+    if (state.radarLayer) { state.map.removeLayer(state.radarLayer); state.radarLayer = null; }
+    btn.classList.remove('is-radar-on');
+    ctrls.hidden = true;
+    return;
+  }
+
+  try {
+    showToast('Carregando radar de chuva ao vivo (RainViewer)...');
+    const data = await fetchJsonWithTimeout('https://api.rainviewer.com/public/weather-maps.json', 10000);
+    const frames = [...(data?.radar?.past || []), ...(data?.radar?.nowcast || [])];
+    if (!frames.length) throw new Error('Sem quadros de radar');
+    state.radarHost = data.host || 'https://tilecache.rainviewer.com';
+    state.radarFrames = frames;
+    state.radarOn = true;
+    btn.classList.add('is-radar-on');
+    ctrls.hidden = false;
+    showRadarFrame(frames.length - 1);
+  } catch (err) {
+    console.warn('RainViewer erro:', err);
+    showToast('Não foi possível carregar o radar de chuva agora.');
+  }
+}
+
+function toggleRadarPlay() {
+  if (state.radarTimer) {
+    stopRadarAnimation();
+    return;
+  }
+  if (!state.radarFrames.length) return;
+  $('btn-radar-play').textContent = '⏸';
+  state.radarTimer = setInterval(() => {
+    const next = (state.radarIdx + 1) % state.radarFrames.length;
+    showRadarFrame(next);
+  }, 750);
+}
+
 function locateUserGps() {
   if (!navigator.geolocation) { showToast('Geolocalização não disponível neste navegador.'); return; }
   showToast('Obtendo sua localização...');
@@ -1807,43 +1944,59 @@ function renderCharts() {
     return d.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
   });
 
+  const datasets = [
+    {
+      label: state.selectedMunicipio ? `Sem luz (${state.selectedMunicipio})` : 'Clientes sem luz (RJ)',
+      data: clientsArr,
+      borderColor: '#dc2626',
+      backgroundColor: 'rgba(220, 38, 38, 0.14)',
+      fill: true,
+      tension: 0.3,
+      pointRadius: pts.length < 20 ? 4 : 1.5,
+      yAxisID: 'y'
+    }
+  ];
+
+  if (state.compareCity && state.comparePoints.length) {
+    const cmpByTime = new Map(state.comparePoints.map(p => [p.t, Number(p.ci) || 0]));
+    datasets.push({
+      label: `Comparar: ${state.compareCity}`,
+      data: pts.map(p => cmpByTime.get(p.t) ?? 0),
+      borderColor: '#9333ea',
+      backgroundColor: 'rgba(147, 51, 234, 0.1)',
+      fill: false,
+      tension: 0.3,
+      pointRadius: pts.length < 20 ? 4 : 1.5,
+      yAxisID: 'y'
+    });
+  } else {
+    datasets.push(
+      {
+        label: 'Ocorrências ativas',
+        data: occArr,
+        borderColor: '#2563eb',
+        backgroundColor: 'transparent',
+        borderDash: [5, 4],
+        tension: 0.3,
+        pointRadius: pts.length < 20 ? 3 : 0,
+        yAxisID: 'y1'
+      },
+      {
+        label: 'Equipes em campo',
+        data: eqArr,
+        borderColor: '#16a34a',
+        backgroundColor: 'transparent',
+        tension: 0.3,
+        pointRadius: pts.length < 20 ? 3 : 0,
+        yAxisID: 'y1'
+      }
+    );
+  }
+
   if (state.chartTimeline) state.chartTimeline.destroy();
   state.chartTimeline = new Chart($('chart-timeline'), {
     type: 'line',
-    data: {
-      labels,
-      datasets: [
-        {
-          label: 'Clientes sem luz',
-          data: clientsArr,
-          borderColor: '#dc2626',
-          backgroundColor: 'rgba(220, 38, 38, 0.14)',
-          fill: true,
-          tension: 0.3,
-          pointRadius: pts.length < 20 ? 4 : 1.5,
-          yAxisID: 'y'
-        },
-        {
-          label: 'Ocorrências ativas',
-          data: occArr,
-          borderColor: '#2563eb',
-          backgroundColor: 'transparent',
-          borderDash: [5, 4],
-          tension: 0.3,
-          pointRadius: pts.length < 20 ? 3 : 0,
-          yAxisID: 'y1'
-        },
-        {
-          label: 'Equipes em campo',
-          data: eqArr,
-          borderColor: '#16a34a',
-          backgroundColor: 'transparent',
-          tension: 0.3,
-          pointRadius: pts.length < 20 ? 3 : 0,
-          yAxisID: 'y1'
-        }
-      ]
-    },
+    data: { labels, datasets },
     options: {
       responsive: true,
       maintainAspectRatio: false,
@@ -2246,10 +2399,20 @@ function bindEvents() {
     state.mapLayerMode = e.target.value;
     renderMunicipiosOnMap();
   });
+  $('btn-map-radar').addEventListener('click', toggleRainRadar);
+  $('btn-radar-play').addEventListener('click', toggleRadarPlay);
+  $('radar-slider').addEventListener('input', e => {
+    stopRadarAnimation();
+    showRadarFrame(Number(e.target.value));
+  });
   $('btn-map-hotspots').addEventListener('click', () => {
     state.showHotspots = !state.showHotspots;
     $('btn-map-hotspots').classList.toggle('is-active-pill', state.showHotspots);
     renderHotspotMarkers();
+  });
+  $('hist-compare-city').addEventListener('change', e => {
+    state.compareCity = e.target.value;
+    loadHistory();
   });
   $('btn-copy-aneel-claim').addEventListener('click', copyAneelClaimText);
 

@@ -232,9 +232,12 @@
             </div>
           </div>
 
-          <div class="kpi-footer">
+          <div class="kpi-footer" title="A Enel RJ publica boletins oficiais a cada ~15 min; o monitor verifica novidades a cada 5 min.">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
-            <span>Enel: <strong id="kpi-last-update">—</strong></span>
+            <div class="kpi-footer-times">
+              <span>Boletim Enel: <strong id="kpi-last-update">—</strong></span>
+              <span class="kpi-footer-sub" id="kpi-collected-sub">Verificado: —</span>
+            </div>
             <span id="kpi-age-label" class="age-pill"></span>
           </div>
         </section>
@@ -314,6 +317,7 @@
             <h2 class="section-title">Pulso da Rede (O que mudou agora)</h2>
             <span class="hint-micro" id="pulse-since">vs coleta anterior</span>
           </div>
+          <div id="pulse-velocity" class="pulse-velocity" hidden></div>
           <div id="pulse-body" class="pulse-body"></div>
         </section>
 
@@ -346,6 +350,9 @@
                 <option value="crit6h">Cor: Críticas ≥6h</option>
                 <option value="load">Cor: Carga/Equipe</option>
               </select>
+              <button id="btn-map-radar" class="map-pill-btn" title="Sobrepor radar de chuva animado ao vivo (RainViewer)">
+                🌧️ Radar
+              </button>
               <button id="btn-map-hotspots" class="map-pill-btn is-active-pill" title="Mostrar/ocultar os 5 principais focos no mapa">
                 🔥 Focos
               </button>
@@ -353,6 +360,13 @@
                 📍 GPS
               </button>
             </div>
+          </div>
+
+          <!-- Floating Rain Radar Animation Controls -->
+          <div id="radar-controls" class="radar-controls" hidden>
+            <button id="btn-radar-play" class="radar-play-btn" title="Reproduzir/Pausar animação do radar">▶</button>
+            <input id="radar-slider" type="range" min="0" max="12" value="12" class="radar-slider" aria-label="Quadro do radar de chuva" />
+            <span id="radar-time" class="radar-time">--:--</span>
           </div>
 
           <div id="leaflet-map" class="leaflet-canvas"></div>
@@ -558,9 +572,14 @@
             </div>
 
             <div class="card chart-card">
-              <div class="card-header-row">
-                <h3 class="section-title">Clientes sem luz, Ocorrências e Equipes ao longo do tempo</h3>
-                <button id="btn-export-history" class="link-btn">Exportar CSV</button>
+              <div class="card-header-row" style="flex-wrap:wrap">
+                <h3 class="section-title">Evolução no Tempo</h3>
+                <div class="hist-compare-controls">
+                  <select id="hist-compare-city" class="filter-select compare-select" aria-label="Comparar com outra cidade">
+                    <option value="">Comparar cidade...</option>
+                  </select>
+                  <button id="btn-export-history" class="link-btn">Exportar CSV</button>
+                </div>
               </div>
               <div class="chart-wrap">
                 <canvas id="chart-timeline"></canvas>
