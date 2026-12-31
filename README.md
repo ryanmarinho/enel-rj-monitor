@@ -1,4 +1,4 @@
-# ⚡ Monitor Enel RJ — Painel de Energia em Tempo Real
+# Monitor Enel RJ — Painel de Energia em Tempo Real
 
 Painel interativo e **PWA (Progressive Web App)** para monitoramento em tempo real de faltas de energia na área de concessão da **Enel Distribuição Rio (66 municípios + 1.013 bairros)**, com dados oficiais atualizados a cada **5 minutos**, histórico persistente e diário pessoal de quedas.
 
