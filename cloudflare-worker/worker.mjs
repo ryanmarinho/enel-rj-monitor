@@ -235,16 +235,21 @@ async function fetchMapPageData() {
   }
 }
 
-async function getOrFetchInmet(env) {
-  try {
-    const cached = await env.DB.prepare("SELECT value, updated_at FROM kv_store WHERE key = 'inmet_cache'").first();
-    if (cached && (Date.now() - Date.parse(cached.updated_at)) < 25 * 60 * 1000) {
-      return JSON.parse(cached.value);
-    }
-  } catch {}
+async function getOrFetchInmet(env, prevSnap = null) {
+  const now = Date.now();
+  if (MEM.inmet && (now - MEM.inmet.fetchedAtMs) < 25 * 60 * 1000) {
+    return MEM.inmet.data;
+  }
+  const prevAlerts = prevSnap?.weatherAlerts;
+  if (prevAlerts?.fetchedAt && (now - Date.parse(prevAlerts.fetchedAt)) < 25 * 60 * 1000) {
+    MEM.inmet = { data: prevAlerts, fetchedAtMs: Date.parse(prevAlerts.fetchedAt) || now };
+    return prevAlerts;
+  }
 
   const data = await fetchJsonSafe(INMET_ALERTS_URL, HEADERS_JSON, 9000);
-  if (!data) return { rjAlerts: [], nationalCount: 0, fetchedAt: null };
+  if (!data) {
+    return prevAlerts || MEM.inmet?.data || { rjAlerts: [], nationalCount: 0, fetchedAt: null };
+  }
   const combined = [...(Array.isArray(data?.hoje) ? data.hoje : []), ...(Array.isArray(data?.futuro) ? data.futuro : [])];
   const seen = new Set();
   const rjAlerts = [];
@@ -278,24 +283,23 @@ async function getOrFetchInmet(env) {
     }
   }
   const result = { rjAlerts, nationalCount, fetchedAt: new Date().toISOString() };
-  try {
-    await env.DB.prepare(
-      "INSERT INTO kv_store (key, value, updated_at) VALUES ('inmet_cache', ?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at"
-    ).bind(JSON.stringify(result), result.fetchedAt).run();
-  } catch {}
+  MEM.inmet = { data: result, fetchedAtMs: now };
   return result;
 }
 
-async function getOrFetchOns(env) {
-  try {
-    const cached = await env.DB.prepare("SELECT value, updated_at FROM kv_store WHERE key = 'ons_cache'").first();
-    if (cached && (Date.now() - Date.parse(cached.updated_at)) < 10 * 60 * 1000) {
-      return JSON.parse(cached.value);
-    }
-  } catch {}
+async function getOrFetchOns(env, prevSnap = null) {
+  const now = Date.now();
+  if (MEM.ons && (now - MEM.ons.fetchedAtMs) < 10 * 60 * 1000) {
+    return MEM.ons.data;
+  }
+  const prevOns = prevSnap?.onsGrid;
+  if (prevOns?.fetchedAt && (now - Date.parse(prevOns.fetchedAt)) < 10 * 60 * 1000) {
+    MEM.ons = { data: prevOns, fetchedAtMs: Date.parse(prevOns.fetchedAt) || now };
+    return prevOns;
+  }
 
   const raw = await fetchJsonSafe(ONS_BALANCO_URL, { Accept: 'application/json', 'User-Agent': HEADERS_JSON['User-Agent'] }, 7000);
-  if (!raw?.sudesteECentroOeste) return null;
+  if (!raw?.sudesteECentroOeste) return prevOns || MEM.ons?.data || null;
 
   const se = raw.sudesteECentroOeste;
   const g = se.geracao || {};
@@ -328,11 +332,7 @@ async function getOrFetchOns(env) {
       geracaoTotalMW: Math.round(sinGer)
     }
   };
-  try {
-    await env.DB.prepare(
-      "INSERT INTO kv_store (key, value, updated_at) VALUES ('ons_cache', ?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at"
-    ).bind(JSON.stringify(result), result.fetchedAt).run();
-  } catch {}
+  MEM.ons = { data: result, fetchedAtMs: now };
   return result;
 }
 
@@ -457,6 +457,102 @@ async function fetchMunicipioOccPage(municipio, page = 1) {
 }
 
 const WORKER_ORIGIN = 'https://enel-rj-monitor.ryanmarinho.workers.dev';
+const GH_DATA_BASE = 'https://raw.githubusercontent.com/ryanmarinho/enel-rj-monitor/data';
+const LEGACY_MUN_HISTORY_CUTOFF = '2027-01-03T00:00:00.000Z';
+
+// Isolate-level warm cache for zero-downtime Edge fallback (also deduplicates concurrent scrapes)
+const MEM = {
+  latest: null,        // { snapshot, json, collectedAt, enelLastUpdate }
+  occ: null,           // { payload, json, collectedAt, enelLastUpdate }
+  health: null,        // health_meta object
+  inmet: null,         // { data, fetchedAtMs }
+  ons: null,           // { data, fetchedAtMs }
+  livePoints: [],      // rolling live points { t, u, ci, oc, eq, m } while D1 is unavailable
+  ghHistory24h: null,  // { points, fetchedAtMs }
+  ghHistoryDaily: null,// { days, fetchedAtMs }
+  d1BlockedUntil: 0    // 60s backoff after D1 quota error so we auto-recover immediately after 00:00 UTC
+};
+let inflightCollect = null;
+
+function isD1QuotaError(err) {
+  const msg = String(err?.message || err || '');
+  return /exceeded|free tier|daily|blocked|quota|7500|limit|D1_ERROR/i.test(msg);
+}
+
+function noteD1Error(err) {
+  if (isD1QuotaError(err)) {
+    MEM.d1BlockedUntil = Date.now() + 60 * 1000;
+    return true;
+  }
+  return false;
+}
+
+function isD1BlockedNow() {
+  return Date.now() < MEM.d1BlockedUntil;
+}
+
+function nextUtcMidnightIso() {
+  const d = new Date();
+  return new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1, 0, 0, 0)).toISOString();
+}
+
+function buildHealthPayload(hm, edgeFallback = false) {
+  const lastMs = hm?.lastCheckedAt
+    ? Date.parse(hm.lastCheckedAt)
+    : (hm?.collectedAt ? Date.parse(hm.collectedAt) : 0);
+  const nextPollInMs = lastMs > 0 ? Math.max(0, 5 * 60 * 1000 - (Date.now() - lastMs)) : 0;
+  return {
+    ok: true,
+    service: 'enel-rj-monitor',
+    mode: edgeFallback ? 'cloudflare-edge-fallback' : 'cloudflare-d1',
+    d1Optimization: 'v6.5-daily-buckets-edge-resilient',
+    d1QuotaFallback: edgeFallback,
+    ...(edgeFallback ? { d1ResetUtc: nextUtcMidnightIso() } : {}),
+    cron: '*/5 * * * *',
+    collectedAt: hm?.lastCheckedAt || hm?.collectedAt || null,
+    enelLastUpdate: hm?.enelLastUpdate || '',
+    nextPollInMs,
+    snapshotCount: Number(hm?.snapshotCount || 0)
+  };
+}
+
+function buildCompactMunMap(municipalities) {
+  const map = {};
+  for (const m of municipalities) {
+    if (m.clientesSemLuz > 0 || m.totalOcorrencias > 0) {
+      map[m.municipio] = [m.clientesSemLuz, m.totalOcorrencias, m.equipesAtivas];
+    }
+  }
+  return map;
+}
+
+function recordMemLivePoint(collectedAt, enelLastUpdate, ci, oc, eq, compactMuns) {
+  const pt = { t: collectedAt, u: enelLastUpdate, ci, oc, eq, m: compactMuns };
+  const last = MEM.livePoints[MEM.livePoints.length - 1];
+  if (last && enelLastUpdate && last.u === enelLastUpdate) {
+    MEM.livePoints[MEM.livePoints.length - 1] = pt;
+  } else {
+    MEM.livePoints.push(pt);
+    if (MEM.livePoints.length > 48) MEM.livePoints.shift();
+  }
+}
+
+async function putEdgeCacheJson(path, bodyStr, sMaxAgeSec, browserMaxAgeSec, etag = '') {
+  try {
+    const cache = typeof caches !== 'undefined' ? caches.default : null;
+    if (!cache) return;
+    const headers = {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': `public, max-age=${browserMaxAgeSec}, s-maxage=${sMaxAgeSec}`,
+      ...CORS_HEADERS
+    };
+    if (etag) headers.ETag = etag;
+    await cache.put(
+      new Request(`${WORKER_ORIGIN}${path}`, { method: 'GET' }),
+      new Response(bodyStr, { status: 200, headers })
+    );
+  } catch {}
+}
 
 async function purgeEdgeCache(onlyHealth = false) {
   try {
@@ -473,6 +569,35 @@ async function purgeEdgeCache(onlyHealth = false) {
         ];
     await Promise.all(urls.map(u => cache.delete(new Request(u, { method: 'GET' })).catch(() => {})));
   } catch {}
+}
+
+async function loadDailyMunBuckets(env, sinceIso) {
+  const startDay = sinceIso.slice(0, 10);
+  const endDay = new Date().toISOString().slice(0, 10);
+  const res = await env.DB.prepare(
+    'SELECT key, value FROM kv_store WHERE key >= ? AND key <= ? ORDER BY key ASC'
+  ).bind(`muns_day_${startDay}`, `muns_day_${endDay}`).all();
+  const entries = [];
+  for (const row of res?.results || []) {
+    try {
+      const arr = JSON.parse(row.value);
+      if (!Array.isArray(arr)) continue;
+      for (const item of arr) {
+        if (Array.isArray(item) && item[0] >= sinceIso) {
+          entries.push({ t: item[0], u: item[1] || '', m: item[2] || {} });
+        }
+      }
+    } catch {}
+  }
+  return { entries, earliestAt: entries.length > 0 ? entries[0].t : null };
+}
+
+function runCollectSingleFlight(env, reason = 'cron') {
+  if (inflightCollect) return inflightCollect;
+  inflightCollect = collectAndPersist(env, reason).finally(() => {
+    inflightCollect = null;
+  });
+  return inflightCollect;
 }
 
 function compactBuckets(b) {
@@ -544,14 +669,20 @@ async function serveEdgeCached(request, ctx, sMaxAgeSec, browserMaxAgeSec, produ
 async function collectAndPersist(env, reason = 'cron') {
   const startedAt = Date.now();
   const collectedAt = new Date().toISOString();
+  let d1Unavailable = isD1BlockedNow();
 
-  // 1. Cheap probe first: Enel summary + 1-row health_meta from kv_store!
+  // 1. Cheap probe first: Enel summary + 1-row health_meta from kv_store (gracefully skips D1 if quota blocked)
   const [summaryRes, healthMetaRow] = await Promise.all([
     fetchJsonDetailed(`${ENEL_SERVLET}?site=pt`, HEADERS_JSON, 12000),
-    env.DB.prepare("SELECT value FROM kv_store WHERE key = 'health_meta'").first().catch(() => null)
+    d1Unavailable
+      ? Promise.resolve(null)
+      : env.DB.prepare("SELECT value FROM kv_store WHERE key = 'health_meta'").first().catch(err => {
+          if (noteD1Error(err)) d1Unavailable = true;
+          return null;
+        })
   ]);
 
-  const healthMeta = healthMetaRow?.value ? JSON.parse(healthMetaRow.value) : null;
+  const healthMeta = healthMetaRow?.value ? JSON.parse(healthMetaRow.value) : MEM.health;
   const summaryPayload = summaryRes.ok ? summaryRes.data : null;
   const rawMunicipios = Array.isArray(summaryPayload?.data) ? summaryPayload.data : [];
   const meta = summaryPayload?.meta || {};
@@ -563,30 +694,72 @@ async function collectAndPersist(env, reason = 'cron') {
 
   const curEnelUpdate = String(meta.lastUpdate || '');
 
-  // ULTRA-LEAN FAST PATH (v6.2): Enel publishes every ~15 min. When bulletin is unchanged,
-  // ONLY touch tiny 200B health_meta (1 row write, 0 snapshot rewrite, keep Edge Cache 100% HOT!).
-  if (curEnelUpdate && healthMeta?.v63Ready && healthMeta.enelLastUpdate === curEnelUpdate) {
+  // ULTRA-LEAN FAST PATH (v6.5): Enel publishes every ~15 min. When bulletin is unchanged:
+  // - If D1 is healthy: touch ONLY tiny 200B health_meta (2 rows_written, 0 snapshot rewrite, keep Edge Cache HOT!).
+  // - If D1 is quota-blocked AND warm snapshot is already in MEM: update Edge Cache /api/health with 0 upstream calls!
+  if (!d1Unavailable && curEnelUpdate && healthMeta?.v65Ready && healthMeta.enelLastUpdate === curEnelUpdate) {
     const updatedMeta = { ...healthMeta, lastCheckedAt: collectedAt };
-    await env.DB.prepare(
-      "INSERT INTO kv_store (key, value, updated_at) VALUES ('health_meta', ?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at"
-    ).bind(JSON.stringify(updatedMeta), collectedAt).run();
-    await purgeEdgeCache(true);
+    MEM.health = updatedMeta;
+    let fastFallback = false;
+    try {
+      await env.DB.prepare(
+        "INSERT INTO kv_store (key, value, updated_at) VALUES ('health_meta', ?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at"
+      ).bind(JSON.stringify(updatedMeta), collectedAt).run();
+    } catch (err) {
+      if (noteD1Error(err)) { d1Unavailable = true; fastFallback = true; }
+      else throw err;
+    }
+    await putEdgeCacheJson('/api/health', JSON.stringify(buildHealthPayload(updatedMeta, fastFallback)), 30, 15);
     console.log(JSON.stringify({
       event: 'collect_unchanged_fast',
       reason,
       enelLastUpdate: curEnelUpdate,
+      edgeFallback: fastFallback,
       durationMs: Date.now() - startedAt
     }));
-    return { ok: true, unchanged: true, checkedAt: collectedAt, enelLastUpdate: curEnelUpdate };
+    return { ok: true, unchanged: true, edgeFallback: fastFallback, checkedAt: collectedAt, enelLastUpdate: curEnelUpdate };
   }
 
-  // 2. New Enel bulletin detected (or initial v6.1 cache warm): fetch companion feeds in parallel
-  const [mapPageData, inmet, weatherByRegion, onsGrid, prevOccRow] = await Promise.all([
+  if (d1Unavailable && curEnelUpdate && MEM.latest?.enelLastUpdate === curEnelUpdate && (Date.now() - Date.parse(MEM.latest.collectedAt)) < 10 * 60 * 1000) {
+    const updatedMeta = { ...(MEM.health || {}), collectedAt: MEM.latest.collectedAt, lastCheckedAt: collectedAt, enelLastUpdate: curEnelUpdate };
+    MEM.health = updatedMeta;
+    await Promise.all([
+      putEdgeCacheJson('/api/health', JSON.stringify(buildHealthPayload(updatedMeta, true)), 30, 15),
+      putEdgeCacheJson('/api/latest', MEM.latest.json, 300, 30, `W/"${MEM.latest.collectedAt}"`),
+      MEM.occ ? putEdgeCacheJson('/api/occurrences', MEM.occ.json, 300, 30, `W/"${MEM.occ.collectedAt}"`) : Promise.resolve()
+    ]);
+    console.log(JSON.stringify({
+      event: 'collect_edge_unchanged',
+      reason,
+      enelLastUpdate: curEnelUpdate,
+      durationMs: Date.now() - startedAt
+    }));
+    return { ok: true, unchanged: true, edgeFallback: true, checkedAt: collectedAt, enelLastUpdate: curEnelUpdate };
+  }
+
+  // 2. New Enel bulletin detected (or cold Edge fallback): load previous snapshot/occurrences (1 query each if D1 healthy)
+  let prevSnapObj = MEM.latest?.snapshot || null;
+  let prevOccObj = MEM.occ?.payload || null;
+  if (!d1Unavailable) {
+    const [prevSnapRow, prevOccRow] = await Promise.all([
+      env.DB.prepare("SELECT value FROM kv_store WHERE key = 'latest_snapshot'").first().catch(err => {
+        if (noteD1Error(err)) d1Unavailable = true;
+        return null;
+      }),
+      env.DB.prepare("SELECT value FROM kv_store WHERE key = 'occurrences_latest'").first().catch(err => {
+        if (noteD1Error(err)) d1Unavailable = true;
+        return null;
+      })
+    ]);
+    if (prevSnapRow?.value) { try { prevSnapObj = JSON.parse(prevSnapRow.value); } catch {} }
+    if (prevOccRow?.value) { try { prevOccObj = JSON.parse(prevOccRow.value); } catch {} }
+  }
+
+  const [mapPageData, inmet, weatherByRegion, onsGrid] = await Promise.all([
     fetchMapPageData(),
-    getOrFetchInmet(env),
+    getOrFetchInmet(env, prevSnapObj),
     fetchRegionalWeather(),
-    getOrFetchOns(env),
-    env.DB.prepare("SELECT value FROM kv_store WHERE key = 'occurrences_latest'").first().catch(() => null)
+    getOrFetchOns(env, prevSnapObj)
   ]);
 
   // 2. Fetch detailed occurrences for top 34 municipalities (stays safely under Free Plan 50 subrequests!)
@@ -867,10 +1040,9 @@ async function collectAndPersist(env, reason = 'cron') {
   let newOccCount = 0;
   let resolvedOccCount = 0;
   try {
-    if (prevOccRow?.value) {
-      const prevOcc = JSON.parse(prevOccRow.value);
-      const prevItems = Array.isArray(prevOcc?.items) ? prevOcc.items : [];
-      if (prevOcc?.enelLastUpdate && prevOcc.enelLastUpdate === curEnelUpdate) {
+    if (prevOccObj) {
+      const prevItems = Array.isArray(prevOccObj?.items) ? prevOccObj.items : [];
+      if (prevOccObj?.enelLastUpdate && prevOccObj.enelLastUpdate === curEnelUpdate) {
         // Same Enel bulletin: preserve previous nw/up flags & counts
         const prevFlags = new Map(prevItems.map(i => [i.n, i]));
         for (const item of allOccurrences) {
@@ -878,7 +1050,7 @@ async function collectAndPersist(env, reason = 'cron') {
           if (pf?.nw) { item.nw = 1; newOccCount++; }
           if (pf?.up) item.up = pf.up;
         }
-        resolvedOccCount = Number(prevOcc.resolvedOccCount) || 0;
+        resolvedOccCount = Number(prevOccObj.resolvedOccCount) || 0;
       } else if (prevItems.length > 0) {
         const prevMap = new Map(prevItems.map(i => [i.n, i.a]));
         const curIds = new Set();
@@ -899,8 +1071,8 @@ async function collectAndPersist(env, reason = 'cron') {
     }
   } catch {}
 
-  // Compute live trends vs previous DISTINCT Enel bulletin in D1
-  const trends = await computeD1Trends(env, collectedAt, curEnelUpdate, totalClientesSemLuz, totalOcorrencias, municipalities);
+  // Compute live trends vs previous DISTINCT Enel bulletin (uses prevSnapObj with 0 municipality_history queries!)
+  const trends = await computeD1Trends(env, collectedAt, curEnelUpdate, totalClientesSemLuz, totalOcorrencias, municipalities, prevSnapObj, d1Unavailable);
   trends.newOccCount = newOccCount;
   trends.resolvedOccCount = resolvedOccCount;
 
@@ -984,108 +1156,170 @@ async function collectAndPersist(env, reason = 'cron') {
     items: allOccurrences
   };
 
-  // Persist into D1 only when bulletin is genuinely new (avoid duplicate flat rows!)
-  const isDuplicateBulletin = Boolean(
-    curEnelUpdate && (
-      healthMeta?.enelLastUpdate === curEnelUpdate ||
-      (await env.DB.prepare('SELECT id FROM snapshots WHERE enel_last_update = ? LIMIT 1').bind(curEnelUpdate).first())
-    )
-  );
+  const snapJson = JSON.stringify(snapshot);
+  const occJson = JSON.stringify(occPayload);
+  const compactMuns = buildCompactMunMap(municipalities);
 
-  const batchStmts = [
-    env.DB.prepare(
-      "INSERT INTO kv_store (key, value, updated_at) VALUES ('latest_snapshot', ?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at"
-    ).bind(JSON.stringify(snapshot), collectedAt),
-    env.DB.prepare(
-      "INSERT INTO kv_store (key, value, updated_at) VALUES ('occurrences_latest', ?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at"
-    ).bind(JSON.stringify(occPayload), collectedAt)
-  ];
+  // Always update isolate memory + live history ring immediately (zero-downtime even if D1 is blocked!)
+  MEM.latest = { snapshot, json: snapJson, collectedAt, enelLastUpdate: snapshot.meta.enelLastUpdate };
+  MEM.occ = { payload: occPayload, json: occJson, collectedAt, enelLastUpdate: snapshot.meta.enelLastUpdate };
+  recordMemLivePoint(collectedAt, snapshot.meta.enelLastUpdate, totalClientesSemLuz, totalOcorrencias, equipesGlobal, compactMuns);
 
   let insertedNewSnap = false;
-  if (!isDuplicateBulletin) {
-    const snapInsert = await env.DB.prepare(`
-      INSERT INTO snapshots (
-        collected_at, enel_last_update, estagio_operacao, equipes,
-        clientes_ativos, clientes_interrompidos, pct_interrompidos,
-        total_ocorrencias, emergenciais, programadas
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).bind(
-      collectedAt, snapshot.meta.enelLastUpdate, snapshot.meta.estagioOperacao,
-      equipesGlobal, totalClientesAtivos, totalClientesSemLuz, pctGlobal,
-      totalOcorrencias, totalEmergenciais, totalProgramadas
-    ).run();
+  let hist24Json = '';
+  let analytics7dJson = '';
+  let newHealthMeta = {
+    collectedAt,
+    lastCheckedAt: collectedAt,
+    enelLastUpdate: snapshot.meta.enelLastUpdate,
+    snapshotCount: Number(healthMeta?.snapshotCount || 0),
+    lastPruneDay: healthMeta?.lastPruneDay || '',
+    lastRelAt: Number(healthMeta?.lastRelAt || 0),
+    v65Ready: true
+  };
 
-    const snapId = snapInsert.meta?.last_row_id || 0;
-    insertedNewSnap = true;
-    const munStmt = env.DB.prepare(
-      'INSERT INTO municipality_history (snapshot_id, collected_at, municipio, municipio_norm, clientes_sem_luz, total_ocorrencias, equipes_ativas) VALUES (?, ?, ?, ?, ?, ?, ?)'
-    );
-    for (const m of municipalities) {
-      if (m.clientesSemLuz > 0 || m.totalOcorrencias > 0) {
-        batchStmts.push(munStmt.bind(snapId, collectedAt, m.municipio, normalizeName(m.municipio), m.clientesSemLuz, m.totalOcorrencias, m.equipesAtivas));
+  if (!d1Unavailable) {
+    try {
+      // Check if bulletin is genuinely new (1 index lookup)
+      const isDuplicateBulletin = Boolean(
+        curEnelUpdate && (
+          healthMeta?.enelLastUpdate === curEnelUpdate ||
+          (await env.DB.prepare('SELECT id FROM snapshots WHERE enel_last_update = ? LIMIT 1').bind(curEnelUpdate).first())
+        )
+      );
+
+      const batchStmts = [
+        env.DB.prepare(
+          "INSERT INTO kv_store (key, value, updated_at) VALUES ('latest_snapshot', ?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at"
+        ).bind(snapJson, collectedAt),
+        env.DB.prepare(
+          "INSERT INTO kv_store (key, value, updated_at) VALUES ('occurrences_latest', ?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at"
+        ).bind(occJson, collectedAt)
+      ];
+
+      // ULTRA-LOW-WRITE v6.5: Instead of 50+ multi-indexed rows in municipality_history (~208 rows_written),
+      // append into ONE compact daily kv_store row `muns_day_YYYY-MM-DD` (ONLY 2 rows_written — 104x fewer writes!!).
+      const todayUtc = collectedAt.slice(0, 10);
+      if (!isDuplicateBulletin) {
+        batchStmts.push(
+          env.DB.prepare(`
+            INSERT INTO snapshots (
+              collected_at, enel_last_update, estagio_operacao, equipes,
+              clientes_ativos, clientes_interrompidos, pct_interrompidos,
+              total_ocorrencias, emergenciais, programadas
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          `).bind(
+            collectedAt, snapshot.meta.enelLastUpdate, snapshot.meta.estagioOperacao,
+            equipesGlobal, totalClientesAtivos, totalClientesSemLuz, pctGlobal,
+            totalOcorrencias, totalEmergenciais, totalProgramadas
+          )
+        );
+        insertedNewSnap = true;
+
+        const dayKey = `muns_day_${todayUtc}`;
+        const existingDayRow = await env.DB.prepare('SELECT value FROM kv_store WHERE key = ?').bind(dayKey).first();
+        let dayArr = [];
+        if (existingDayRow?.value) {
+          try {
+            const parsed = JSON.parse(existingDayRow.value);
+            if (Array.isArray(parsed)) dayArr = parsed;
+          } catch {}
+        }
+        const entry = [collectedAt, snapshot.meta.enelLastUpdate, compactMuns];
+        if (dayArr.length > 0 && snapshot.meta.enelLastUpdate && dayArr[dayArr.length - 1][1] === snapshot.meta.enelLastUpdate) {
+          dayArr[dayArr.length - 1] = entry;
+        } else {
+          dayArr.push(entry);
+          if (dayArr.length > 200) dayArr = dayArr.slice(-200);
+        }
+        batchStmts.push(
+          env.DB.prepare(
+            'INSERT INTO kv_store (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at'
+          ).bind(dayKey, JSON.stringify(dayArr), collectedAt)
+        );
+      }
+
+      // Prune data older than 90 days ONLY ONCE PER DAY (only snapshots + 1 old muns_day_* key; never mass-delete legacy municipality_history!)
+      let lastPruneDay = healthMeta?.lastPruneDay || '';
+      if (lastPruneDay !== todayUtc) {
+        const cutoff90d = new Date(Date.now() - 90 * 24 * 3600 * 1000).toISOString();
+        const cutoffDayKey = `muns_day_${cutoff90d.slice(0, 10)}`;
+        batchStmts.push(env.DB.prepare('DELETE FROM snapshots WHERE collected_at < ?').bind(cutoff90d));
+        batchStmts.push(env.DB.prepare("DELETE FROM kv_store WHERE key >= 'muns_day_' AND key < ?").bind(cutoffDayKey));
+        lastPruneDay = todayUtc;
+      }
+
+      await env.DB.batch(batchStmts);
+
+      // Precompute hot read payloads into kv_store so user GETs read 1 single row (or 0 on Edge Cache!)
+      const prevSnapCount = Number(healthMeta?.snapshotCount || 0);
+      let snapshotCount = prevSnapCount > 0 ? prevSnapCount + (insertedNewSnap ? 1 : 0) : 0;
+      if (!snapshotCount) {
+        const cntRow = await env.DB.prepare('SELECT COUNT(*) AS cnt FROM snapshots').first();
+        snapshotCount = Number(cntRow?.cnt || 0);
+      }
+
+      let lastRelAt = Number(healthMeta?.lastRelAt || 0);
+      const refreshReliability = !lastRelAt || (Date.now() - lastRelAt) >= 3 * 3600 * 1000;
+
+      const [hist24, analytics7d] = await Promise.all([
+        queryD1History(env, '24h', '', true),
+        queryD1Analytics(env, 7, '', refreshReliability)
+      ]);
+      if (refreshReliability) lastRelAt = Date.now();
+
+      hist24Json = JSON.stringify(hist24);
+      analytics7dJson = JSON.stringify(analytics7d);
+      newHealthMeta = {
+        collectedAt,
+        lastCheckedAt: collectedAt,
+        enelLastUpdate: snapshot.meta.enelLastUpdate,
+        snapshotCount,
+        lastPruneDay,
+        lastRelAt,
+        v65Ready: true
+      };
+
+      await env.DB.batch([
+        env.DB.prepare(
+          "INSERT INTO kv_store (key, value, updated_at) VALUES ('health_meta', ?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at"
+        ).bind(JSON.stringify(newHealthMeta), collectedAt),
+        env.DB.prepare(
+          "INSERT INTO kv_store (key, value, updated_at) VALUES ('history_24h_spark', ?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at"
+        ).bind(hist24Json, collectedAt),
+        env.DB.prepare(
+          "INSERT INTO kv_store (key, value, updated_at) VALUES ('analytics_global_7d', ?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at"
+        ).bind(analytics7dJson, collectedAt)
+      ]);
+    } catch (err) {
+      if (noteD1Error(err)) {
+        d1Unavailable = true;
+        console.warn(JSON.stringify({ event: 'd1_quota_fallback_activated', reason, error: err.message }));
+      } else {
+        throw err;
       }
     }
   }
 
-  // Prune data older than 90 days ONLY ONCE PER DAY (eliminates 287 redundant scans/day!)
-  const todayUtc = collectedAt.slice(0, 10);
-  let lastPruneDay = healthMeta?.lastPruneDay || '';
-  if (lastPruneDay !== todayUtc) {
-    const cutoff90d = new Date(Date.now() - 90 * 24 * 3600 * 1000).toISOString();
-    batchStmts.push(env.DB.prepare('DELETE FROM snapshots WHERE collected_at < ?').bind(cutoff90d));
-    batchStmts.push(env.DB.prepare('DELETE FROM municipality_history WHERE collected_at < ?').bind(cutoff90d));
-    lastPruneDay = todayUtc;
-  }
+  MEM.health = newHealthMeta;
+  const etag = `W/"${collectedAt}"`;
 
-  await env.DB.batch(batchStmts);
-
-  // Precompute hot read payloads into kv_store so user GETs read 1 single row (or 0 on Edge Cache)!
-  const prevSnapCount = Number(healthMeta?.snapshotCount || 0);
-  let snapshotCount = prevSnapCount > 0 ? prevSnapCount + (insertedNewSnap ? 1 : 0) : 0;
-  if (!snapshotCount) {
-    const cntRow = await env.DB.prepare('SELECT COUNT(*) AS cnt FROM snapshots').first();
-    snapshotCount = Number(cntRow?.cnt || 0);
-  }
-
-  let lastRelAt = Number(healthMeta?.lastRelAt || 0);
-  const refreshReliability = !lastRelAt || (Date.now() - lastRelAt) >= 3 * 3600 * 1000;
-
-  const [hist24, analytics7d] = await Promise.all([
-    queryD1History(env, '24h', '', true),
-    queryD1Analytics(env, 7, '', refreshReliability)
-  ]);
-  if (refreshReliability) lastRelAt = Date.now();
-
-  const newHealthMeta = {
-    collectedAt,
-    lastCheckedAt: collectedAt,
-    enelLastUpdate: snapshot.meta.enelLastUpdate,
-    snapshotCount,
-    lastPruneDay,
-    lastRelAt,
-    v63Ready: true
-  };
-
-  await env.DB.batch([
-    env.DB.prepare(
-      "INSERT INTO kv_store (key, value, updated_at) VALUES ('health_meta', ?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at"
-    ).bind(JSON.stringify(newHealthMeta), collectedAt),
-    env.DB.prepare(
-      "INSERT INTO kv_store (key, value, updated_at) VALUES ('history_24h_spark', ?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at"
-    ).bind(JSON.stringify(hist24), collectedAt),
-    env.DB.prepare(
-      "INSERT INTO kv_store (key, value, updated_at) VALUES ('analytics_global_7d', ?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at"
-    ).bind(JSON.stringify(analytics7d), collectedAt)
-  ]);
-
-  await purgeEdgeCache();
+  // Seed Edge Cache directly so visitors immediately get 3ms HITs (and 100% live data even if D1 is quota-blocked!)
+  const seedTasks = [
+    putEdgeCacheJson('/api/latest', snapJson, 300, 30, etag),
+    putEdgeCacheJson('/api/occurrences', occJson, 300, 30, etag),
+    putEdgeCacheJson('/api/health', JSON.stringify(buildHealthPayload(newHealthMeta, d1Unavailable)), 30, 15)
+  ];
+  if (hist24Json) seedTasks.push(putEdgeCacheJson('/api/history?range=24h&spark=1', hist24Json, 300, 45));
+  if (analytics7dJson) seedTasks.push(putEdgeCacheJson('/api/analytics?days=7', analytics7dJson, 300, 60));
+  await Promise.all(seedTasks);
 
   console.log(JSON.stringify({
-    event: 'collect_ok',
+    event: d1Unavailable ? 'collect_edge_fallback' : 'collect_ok',
     reason,
     enelLastUpdate: snapshot.meta.enelLastUpdate,
     insertedNewSnap,
-    refreshReliability,
+    edgeFallback: d1Unavailable,
     semLuz: totalClientesSemLuz,
     ocorrencias: totalOcorrencias,
     equipes: equipesGlobal,
@@ -1093,32 +1327,82 @@ async function collectAndPersist(env, reason = 'cron') {
     durationMs: Date.now() - startedAt
   }));
 
-  return { ok: true, snapshot };
+  return {
+    ok: true,
+    edgeFallback: d1Unavailable,
+    checkedAt: collectedAt,
+    enelLastUpdate: snapshot.meta.enelLastUpdate,
+    snapshot
+  };
 }
 
-async function computeD1Trends(env, collectedAt, curEnelUpdate, curClients, curOcc, municipalities) {
+async function computeD1Trends(env, collectedAt, curEnelUpdate, curClients, curOcc, municipalities, prevSnapObj = null, d1Unavailable = false) {
   const empty = {
     prevPointAt: null, prevEnelUpdate: '', deltaClientsPrev: 0, deltaOccPrev: 0,
     deltaClients1h: null, deltaOcc1h: null, velocityPerHour: null, etaHours: null,
     newOccCount: 0, resolvedOccCount: 0, munDeltaPrev: {}, worsening: [], improving: []
   };
   try {
-    // Compare against the most recent snapshot from a PREVIOUS distinct Enel bulletin so Pulso da Rede never goes blank!
-    let prev = curEnelUpdate
-      ? await env.DB.prepare('SELECT id, collected_at, enel_last_update, clientes_interrompidos, total_ocorrencias FROM snapshots WHERE enel_last_update != ? ORDER BY id DESC LIMIT 1').bind(curEnelUpdate).first()
-      : null;
-    if (!prev) {
-      prev = await env.DB.prepare('SELECT id, collected_at, enel_last_update, clientes_interrompidos, total_ocorrencias FROM snapshots ORDER BY id DESC LIMIT 1').first();
+    // Fast path 1: same bulletin as prevSnapObj -> reuse its trends directly (0 D1 reads!)
+    if (prevSnapObj?.meta?.enelLastUpdate && prevSnapObj.meta.enelLastUpdate === curEnelUpdate && prevSnapObj.trends?.prevPointAt) {
+      return { ...prevSnapObj.trends };
     }
+
+    let prev = null;
+    let prevMap = new Map();
+
+    // Fast path 2: prevSnapObj is a DIFFERENT Enel bulletin -> use its municipalities directly (0 municipality_history reads!)
+    if (prevSnapObj?.meta?.enelLastUpdate && prevSnapObj.meta.enelLastUpdate !== curEnelUpdate && Array.isArray(prevSnapObj.municipalities)) {
+      prev = {
+        collected_at: prevSnapObj.meta.collectedAt,
+        enel_last_update: prevSnapObj.meta.enelLastUpdate,
+        clientes_interrompidos: Number(prevSnapObj.summary?.clientesInterrompidos || 0),
+        total_ocorrencias: Number(prevSnapObj.summary?.totalOcorrencias || 0)
+      };
+      for (const pm of prevSnapObj.municipalities) {
+        prevMap.set(pm.municipio, Number(pm.clientesSemLuz || 0));
+      }
+    } else if (!d1Unavailable) {
+      prev = curEnelUpdate
+        ? await env.DB.prepare('SELECT id, collected_at, enel_last_update, clientes_interrompidos, total_ocorrencias FROM snapshots WHERE enel_last_update != ? ORDER BY id DESC LIMIT 1').bind(curEnelUpdate).first()
+        : null;
+      if (!prev) {
+        prev = await env.DB.prepare('SELECT id, collected_at, enel_last_update, clientes_interrompidos, total_ocorrencias FROM snapshots ORDER BY id DESC LIMIT 1').first();
+      }
+      if (!prev) return empty;
+      // Try daily bucket first (1 row read), fallback to legacy municipality_history only if pre-cutoff
+      const dayKey = `muns_day_${String(prev.collected_at || '').slice(0, 10)}`;
+      const dayRow = await env.DB.prepare('SELECT value FROM kv_store WHERE key = ?').bind(dayKey).first().catch(() => null);
+      let foundInBucket = false;
+      if (dayRow?.value) {
+        try {
+          const arr = JSON.parse(dayRow.value);
+          const match = Array.isArray(arr) ? arr.slice().reverse().find(e => e[1] === prev.enel_last_update || e[0] === prev.collected_at) : null;
+          if (match?.[2]) {
+            for (const [k, v] of Object.entries(match[2])) prevMap.set(k, Number(v?.[0] || 0));
+            foundInBucket = true;
+          }
+        } catch {}
+      }
+      if (!foundInBucket && prev.id) {
+        const prevMunsRes = await env.DB.prepare('SELECT municipio, clientes_sem_luz FROM municipality_history WHERE snapshot_id = ?').bind(prev.id).all();
+        for (const r of prevMunsRes?.results || []) prevMap.set(r.municipio, r.clientes_sem_luz);
+      }
+    }
+
     if (!prev) return empty;
 
     const cutoff1h = new Date(Date.parse(collectedAt) - 55 * 60 * 1000).toISOString();
-    const [ref1h, prevMunsRes] = await Promise.all([
-      env.DB.prepare('SELECT collected_at, clientes_interrompidos, total_ocorrencias FROM snapshots WHERE collected_at <= ? ORDER BY collected_at DESC LIMIT 1').bind(cutoff1h).first(),
-      env.DB.prepare('SELECT municipio, clientes_sem_luz FROM municipality_history WHERE snapshot_id = ?').bind(prev.id).all()
-    ]);
+    let ref1h = null;
+    if (!d1Unavailable) {
+      ref1h = await env.DB.prepare(
+        'SELECT collected_at, clientes_interrompidos, total_ocorrencias FROM snapshots WHERE collected_at <= ? ORDER BY collected_at DESC LIMIT 1'
+      ).bind(cutoff1h).first().catch(() => null);
+    } else if (MEM.livePoints.length > 0) {
+      const m1h = MEM.livePoints.slice().reverse().find(p => p.t <= cutoff1h);
+      if (m1h) ref1h = { collected_at: m1h.t, clientes_interrompidos: m1h.ci, total_ocorrencias: m1h.oc };
+    }
 
-    const prevMap = new Map((prevMunsRes?.results || []).map(r => [r.municipio, r.clientes_sem_luz]));
     const munDeltaPrev = {};
     const worsening = [];
     const improving = [];
@@ -1185,21 +1469,53 @@ async function queryD1History(env, range, municipio, includeSparkMap = false) {
 
   if (municipio) {
     const norm = normalizeName(municipio);
-    if (range === '7d' || range === '30d') {
-      const res = await env.DB.prepare(`
-        SELECT substr(collected_at, 1, 13) || ':00:00.000Z' AS t,
-               MAX(clientes_sem_luz) AS ci, MAX(total_ocorrencias) AS oc, MAX(equipes_ativas) AS eq
-        FROM municipality_history WHERE municipio_norm = ? AND collected_at >= ?
-        GROUP BY substr(collected_at, 1, 13) ORDER BY t ASC
-      `).bind(norm, since).all();
-      return { range, municipio, resolution: 'hourly', points: res.results || [] };
+    const buckets = await loadDailyMunBuckets(env, since);
+    const rawPts = [];
+
+    // Only read legacy municipality_history for dates before v6.5 daily buckets took over
+    if (since < LEGACY_MUN_HISTORY_CUTOFF) {
+      const legacyUpper = buckets.earliestAt && buckets.earliestAt < LEGACY_MUN_HISTORY_CUTOFF
+        ? buckets.earliestAt
+        : LEGACY_MUN_HISTORY_CUTOFF;
+      const legacyRes = await env.DB.prepare(`
+        SELECT collected_at AS t, clientes_sem_luz AS ci, total_ocorrencias AS oc, equipes_ativas AS eq
+        FROM municipality_history WHERE municipio_norm = ? AND collected_at >= ? AND collected_at < ?
+        ORDER BY collected_at ASC
+      `).bind(norm, since, legacyUpper).all();
+      for (const r of legacyRes.results || []) {
+        rawPts.push({ t: r.t, ci: Number(r.ci || 0), oc: Number(r.oc || 0), eq: Number(r.eq || 0) });
+      }
     }
-    const res = await env.DB.prepare(`
-      SELECT collected_at AS t, clientes_sem_luz AS ci, total_ocorrencias AS oc, equipes_ativas AS eq
-      FROM municipality_history WHERE municipio_norm = ? AND collected_at >= ?
-      ORDER BY collected_at ASC
-    `).bind(norm, since).all();
-    return { range, municipio, resolution: '5min', points: res.results || [] };
+
+    for (const e of buckets.entries) {
+      let val = e.m[municipio];
+      if (!val) {
+        for (const [k, v] of Object.entries(e.m)) {
+          if (normalizeName(k) === norm) { val = v; break; }
+        }
+      }
+      if (val) {
+        rawPts.push({ t: e.t, ci: Number(val[0] || 0), oc: Number(val[1] || 0), eq: Number(val[2] || 0) });
+      }
+    }
+
+    rawPts.sort((a, b) => (a.t < b.t ? -1 : a.t > b.t ? 1 : 0));
+
+    if (range === '7d' || range === '30d') {
+      const byHour = new Map();
+      for (const p of rawPts) {
+        const hk = p.t.slice(0, 13) + ':00:00.000Z';
+        const cur = byHour.get(hk);
+        if (!cur) byHour.set(hk, { t: hk, ci: p.ci, oc: p.oc, eq: p.eq });
+        else {
+          if (p.ci > cur.ci) cur.ci = p.ci;
+          if (p.oc > cur.oc) cur.oc = p.oc;
+          if (p.eq > cur.eq) cur.eq = p.eq;
+        }
+      }
+      return { range, municipio, resolution: 'hourly', points: Array.from(byHour.values()) };
+    }
+    return { range, municipio, resolution: '5min', points: rawPts };
   }
 
   if (range === '7d' || range === '30d') {
@@ -1221,29 +1537,48 @@ async function queryD1History(env, range, municipio, includeSparkMap = false) {
 
   // Sample up to 24 evenly-spaced snapshots across the FULL time window for true 24h Favorites sparklines
   if (includeSparkMap && points.length > 0) {
+    const buckets = await loadDailyMunBuckets(env, since);
+    const bucketByTime = new Map();
+    const bucketByUpdate = new Map();
+    for (const e of buckets.entries) {
+      const compact = {};
+      for (const [city, arr] of Object.entries(e.m)) compact[city] = [Number(arr?.[0] || 0)];
+      bucketByTime.set(e.t, compact);
+      if (e.u) bucketByUpdate.set(e.u, compact);
+    }
+
     const sampleCount = Math.min(24, points.length);
-    const sampledIds = [];
+    const sampledIndices = [];
     for (let i = 0; i < sampleCount; i++) {
       const idx = sampleCount === 1 ? points.length - 1 : Math.round((i * (points.length - 1)) / (sampleCount - 1));
-      const id = points[idx].id;
-      if (!sampledIds.includes(id)) sampledIds.push(id);
+      if (!sampledIndices.includes(idx)) sampledIndices.push(idx);
     }
-    const ph = sampledIds.map(() => '?').join(',');
-    const mRes = await env.DB.prepare(
-      `SELECT snapshot_id, municipio, clientes_sem_luz FROM municipality_history WHERE snapshot_id IN (${ph})`
-    ).bind(...sampledIds).all();
-    const bySnap = new Map();
-    for (const r of mRes.results || []) {
-      if (!bySnap.has(r.snapshot_id)) bySnap.set(r.snapshot_id, {});
-      bySnap.get(r.snapshot_id)[r.municipio] = [r.clientes_sem_luz];
+
+    const missingLegacyIds = [];
+    for (const idx of sampledIndices) {
+      const p = points[idx];
+      const m = bucketByTime.get(p.t) || (p.u ? bucketByUpdate.get(p.u) : null);
+      if (m) p.m = m;
+      else if (p.t < LEGACY_MUN_HISTORY_CUTOFF) missingLegacyIds.push(p.id);
     }
-    for (const p of points) {
-      if (bySnap.has(p.id)) p.m = bySnap.get(p.id);
-      delete p.id;
+
+    if (missingLegacyIds.length > 0) {
+      const ph = missingLegacyIds.map(() => '?').join(',');
+      const mRes = await env.DB.prepare(
+        `SELECT snapshot_id, municipio, clientes_sem_luz FROM municipality_history WHERE snapshot_id IN (${ph})`
+      ).bind(...missingLegacyIds).all();
+      const bySnap = new Map();
+      for (const r of mRes.results || []) {
+        if (!bySnap.has(r.snapshot_id)) bySnap.set(r.snapshot_id, {});
+        bySnap.get(r.snapshot_id)[r.municipio] = [r.clientes_sem_luz];
+      }
+      for (const idx of sampledIndices) {
+        const p = points[idx];
+        if (!p.m && bySnap.has(p.id)) p.m = bySnap.get(p.id);
+      }
     }
-  } else {
-    for (const p of points) delete p.id;
   }
+  for (const p of points) delete p.id;
 
   return { range, municipio: null, resolution: '5min', points };
 }
@@ -1264,40 +1599,47 @@ async function queryD1Analytics(env, days = 7, municipio = '', recomputeReliabil
 
   const shouldQueryReliability = !munNorm && (recomputeReliability || !cachedGlobal?.cityReliability?.length);
   const shouldQueryBulletins = !munNorm || !cachedGlobal?.bulletinFeed?.length;
+  const needBuckets = Boolean(munNorm || shouldQueryReliability);
 
-  const [hourlyRes, reliabilityRes, bulletinsRes, metaRes, latestSnap] = await Promise.all([
+  const buckets = needBuckets ? await loadDailyMunBuckets(env, since) : { entries: [], earliestAt: null };
+  const needLegacyMuns = needBuckets && since < LEGACY_MUN_HISTORY_CUTOFF;
+  const legacyUpper = buckets.earliestAt && buckets.earliestAt < LEGACY_MUN_HISTORY_CUTOFF
+    ? buckets.earliestAt
+    : LEGACY_MUN_HISTORY_CUTOFF;
+
+  const [hourlyRes, legacyRelRes, bulletinsRes, metaRes, latestSnap] = await Promise.all([
     munNorm
-      ? env.DB.prepare(`
-          SELECT CAST(strftime('%H', datetime(collected_at, '-3 hours')) AS INTEGER) AS hr,
-                 ROUND(AVG(clientes_sem_luz)) AS avg_ci,
-                 MAX(clientes_sem_luz) AS max_ci,
-                 COUNT(*) AS samples
-          FROM municipality_history
-          WHERE municipio_norm = ? AND collected_at >= ?
-          GROUP BY hr ORDER BY hr ASC
-        `).bind(munNorm, since).all()
+      ? (needLegacyMuns
+          ? env.DB.prepare(`
+              SELECT CAST(strftime('%H', datetime(collected_at, '-3 hours')) AS INTEGER) AS hr,
+                     SUM(clientes_sem_luz) AS sum_ci,
+                     MAX(clientes_sem_luz) AS max_ci,
+                     COUNT(*) AS samples
+              FROM municipality_history
+              WHERE municipio_norm = ? AND collected_at >= ? AND collected_at < ?
+              GROUP BY hr ORDER BY hr ASC
+            `).bind(munNorm, since, legacyUpper).all()
+          : Promise.resolve({ results: [] }))
       : env.DB.prepare(`
           SELECT CAST(strftime('%H', datetime(collected_at, '-3 hours')) AS INTEGER) AS hr,
-                 ROUND(AVG(clientes_interrompidos)) AS avg_ci,
+                 SUM(clientes_interrompidos) AS sum_ci,
                  MAX(clientes_interrompidos) AS max_ci,
                  COUNT(*) AS samples
           FROM snapshots
           WHERE collected_at >= ?
           GROUP BY hr ORDER BY hr ASC
         `).bind(since).all(),
-    shouldQueryReliability
+    shouldQueryReliability && needLegacyMuns
       ? env.DB.prepare(`
           SELECT municipio,
-                 ROUND(AVG(clientes_sem_luz)) AS avg_ci,
+                 SUM(clientes_sem_luz) AS sum_ci,
                  MAX(clientes_sem_luz) AS peak_ci,
                  SUM(CASE WHEN clientes_sem_luz >= 100 THEN 1 ELSE 0 END) AS crit_samples,
                  COUNT(*) AS samples
           FROM municipality_history
-          WHERE collected_at >= ?
+          WHERE collected_at >= ? AND collected_at < ?
           GROUP BY municipio
-          ORDER BY avg_ci DESC, peak_ci DESC
-          LIMIT 12
-        `).bind(since).all()
+        `).bind(since, legacyUpper).all()
       : Promise.resolve(null),
     shouldQueryBulletins
       ? env.DB.prepare(`
@@ -1319,22 +1661,60 @@ async function queryD1Analytics(env, days = 7, municipio = '', recomputeReliabil
         `).bind(since).first()
       : Promise.resolve(null),
     munNorm
-      ? env.DB.prepare('SELECT clientes_sem_luz AS cur FROM municipality_history WHERE municipio_norm = ? ORDER BY collected_at DESC LIMIT 1').bind(munNorm).first()
+      ? Promise.resolve(null)
       : env.DB.prepare('SELECT clientes_interrompidos AS cur FROM snapshots ORDER BY id DESC LIMIT 1').first()
   ]);
 
-  const byHr = new Map((hourlyRes?.results || []).map(r => [Number(r.hr), r]));
+  const byHr = new Map();
+  for (const r of hourlyRes?.results || []) {
+    byHr.set(Number(r.hr), {
+      sumCi: Number(r.sum_ci || 0),
+      maxCi: Number(r.max_ci || 0),
+      samples: Number(r.samples || 0)
+    });
+  }
+
+  let latestMunCur = Number(latestSnap?.cur || 0);
+  if (munNorm) {
+    let foundLatestBucket = false;
+    for (const e of buckets.entries) {
+      let val = e.m[municipio];
+      if (!val) {
+        for (const [k, v] of Object.entries(e.m)) {
+          if (normalizeName(k) === munNorm) { val = v; break; }
+        }
+      }
+      if (!val) continue;
+      const ci = Number(val[0] || 0);
+      latestMunCur = ci;
+      foundLatestBucket = true;
+      const hr = new Date(Date.parse(e.t) - 3 * 3600e3).getUTCHours();
+      const slot = byHr.get(hr) || { sumCi: 0, maxCi: 0, samples: 0 };
+      slot.sumCi += ci;
+      if (ci > slot.maxCi) slot.maxCi = ci;
+      slot.samples++;
+      byHr.set(hr, slot);
+    }
+    if (!foundLatestBucket && needLegacyMuns) {
+      const legLast = await env.DB.prepare(
+        'SELECT clientes_sem_luz AS cur FROM municipality_history WHERE municipio_norm = ? ORDER BY collected_at DESC LIMIT 1'
+      ).bind(munNorm).first().catch(() => null);
+      latestMunCur = Number(legLast?.cur || 0);
+    }
+  }
+
   const hourlyProfile = [];
   let worstHour = null;
   let bestHour = null;
   for (let h = 0; h < 24; h++) {
-    const row = byHr.get(h);
+    const slot = byHr.get(h);
+    const samples = Number(slot?.samples || 0);
     const entry = {
       hour: h,
       label: `${String(h).padStart(2, '0')}h`,
-      avgClients: Number(row?.avg_ci || 0),
-      maxClients: Number(row?.max_ci || 0),
-      samples: Number(row?.samples || 0)
+      avgClients: samples > 0 ? Math.round(slot.sumCi / samples) : 0,
+      maxClients: Number(slot?.maxCi || 0),
+      samples
     };
     hourlyProfile.push(entry);
     if (entry.samples > 0) {
@@ -1345,7 +1725,7 @@ async function queryD1Analytics(env, days = 7, municipio = '', recomputeReliabil
 
   const nowBrtHour = new Date(Date.now() - 3 * 3600e3).getUTCHours();
   const curHrSlot = hourlyProfile[nowBrtHour];
-  const curVal = Number(latestSnap?.cur || 0);
+  const curVal = munNorm ? latestMunCur : Number(latestSnap?.cur || 0);
   let anomaly = null;
   if (curHrSlot && curHrSlot.samples >= 2 && curHrSlot.avgClients > 0) {
     const pct = Math.round(((curVal - curHrSlot.avgClients) / curHrSlot.avgClients) * 100);
@@ -1368,20 +1748,46 @@ async function queryD1Analytics(env, days = 7, municipio = '', recomputeReliabil
   const totalSnapCount = Math.max(1, statsObj.totalSnapshots || 1);
   const hoursPerSample = statsObj.spanHours > 0 ? Math.min(1, Math.max(0.08, statsObj.spanHours / totalSnapCount)) : 0.25;
 
-  const cityReliability = reliabilityRes
-    ? (reliabilityRes.results || []).map(r => {
-        const hoursCrit = Number((Number(r.crit_samples || 0) * hoursPerSample).toFixed(1));
-        const reliabilityPct = Number((100 - Math.min(100, (Number(r.crit_samples || 0) / totalSnapCount) * 100)).toFixed(1));
+  let cityReliability = cachedGlobal?.cityReliability || [];
+  if (shouldQueryReliability) {
+    const aggMap = new Map();
+    for (const r of legacyRelRes?.results || []) {
+      aggMap.set(r.municipio, {
+        municipio: r.municipio,
+        sumCi: Number(r.sum_ci || 0),
+        peakCi: Number(r.peak_ci || 0),
+        critSamples: Number(r.crit_samples || 0),
+        samples: Number(r.samples || 0)
+      });
+    }
+    for (const e of buckets.entries) {
+      for (const [city, val] of Object.entries(e.m)) {
+        const ci = Number(val?.[0] || 0);
+        const cur = aggMap.get(city) || { municipio: city, sumCi: 0, peakCi: 0, critSamples: 0, samples: 0 };
+        cur.sumCi += ci;
+        if (ci > cur.peakCi) cur.peakCi = ci;
+        if (ci >= 100) cur.critSamples++;
+        cur.samples++;
+        aggMap.set(city, cur);
+      }
+    }
+    cityReliability = Array.from(aggMap.values())
+      .map(r => {
+        const avgClients = r.samples > 0 ? Math.round(r.sumCi / r.samples) : 0;
+        const hoursCrit = Number((r.critSamples * hoursPerSample).toFixed(1));
+        const reliabilityPct = Number((100 - Math.min(100, (r.critSamples / totalSnapCount) * 100)).toFixed(1));
         return {
           municipio: r.municipio,
-          avgClients: Number(r.avg_ci || 0),
-          peakClients: Number(r.peak_ci || 0),
+          avgClients,
+          peakClients: r.peakCi,
           hoursCrit100: hoursCrit,
           reliabilityPct,
-          samples: Number(r.samples || 0)
+          samples: r.samples
         };
       })
-    : (cachedGlobal?.cityReliability || []);
+      .sort((a, b) => b.avgClients - a.avgClients || b.peakClients - a.peakClients)
+      .slice(0, 12);
+  }
 
   let bulletinFeed = cachedGlobal?.bulletinFeed || [];
   if (bulletinsRes) {
@@ -1415,10 +1821,185 @@ async function queryD1Analytics(env, days = 7, municipio = '', recomputeReliabil
   };
 }
 
+// Edge Fallback history & analytics (used ONLY when D1 is temporarily quota-blocked)
+async function loadGhHistoryPoints() {
+  const now = Date.now();
+  if (MEM.ghHistory24h && (now - MEM.ghHistory24h.fetchedAtMs) < 15 * 60 * 1000) {
+    return MEM.ghHistory24h.points;
+  }
+  const raw = await fetchJsonSafe(`${GH_DATA_BASE}/history-24h.json`, { Accept: 'application/json' }, 5000);
+  const pts = Array.isArray(raw?.points) ? raw.points : [];
+  if (pts.length > 0) MEM.ghHistory24h = { points: pts, fetchedAtMs: now };
+  return pts;
+}
+
+async function getCombinedFallbackPoints() {
+  const ghPts = await loadGhHistoryPoints();
+  const byKey = new Map();
+  for (const p of ghPts) {
+    if (!p?.t) continue;
+    byKey.set(p.u || p.t, { t: p.t, u: p.u || '', ci: Number(p.ci || 0), oc: Number(p.oc || 0), eq: Number(p.eq || 0), m: p.m || {} });
+  }
+  for (const p of MEM.livePoints) {
+    byKey.set(p.u || p.t, p);
+  }
+  return Array.from(byKey.values()).sort((a, b) => (a.t < b.t ? -1 : a.t > b.t ? 1 : 0));
+}
+
+async function loadFallbackHistory(range, municipio, includeSparkMap = false) {
+  const rangeMsMap = { '6h': 6 * 3600e3, '24h': 24 * 3600e3, '48h': 48 * 3600e3, '7d': 7 * 86400e3, '30d': 30 * 86400e3 };
+  const since = new Date(Date.now() - (rangeMsMap[range] || rangeMsMap['24h'])).toISOString();
+  const all = (await getCombinedFallbackPoints()).filter(p => p.t >= since);
+
+  if (municipio) {
+    const norm = normalizeName(municipio);
+    const pts = [];
+    for (const p of all) {
+      let val = p.m?.[municipio];
+      if (!val && p.m) {
+        for (const [k, v] of Object.entries(p.m)) {
+          if (normalizeName(k) === norm) { val = v; break; }
+        }
+      }
+      if (val) pts.push({ t: p.t, ci: Number(val[0] || 0), oc: Number(val[1] || 0), eq: Number(val[2] || 0) });
+    }
+    return { range, municipio, resolution: '5min', edgeFallback: true, points: pts };
+  }
+
+  const pts = all.map(p => {
+    const out = { t: p.t, u: p.u, ci: p.ci, oc: p.oc, eq: p.eq };
+    if (includeSparkMap && p.m) {
+      const m = {};
+      for (const [k, v] of Object.entries(p.m)) m[k] = [Number(v?.[0] || 0)];
+      out.m = m;
+    }
+    return out;
+  });
+  return { range, municipio: null, resolution: '5min', edgeFallback: true, points: pts };
+}
+
+async function buildFallbackAnalytics(days = 7, municipio = '') {
+  const safeDays = Math.max(1, Math.min(90, Number(days) || 7));
+  const munNorm = municipio ? normalizeName(municipio) : '';
+  const all = await getCombinedFallbackPoints();
+
+  const byHr = new Map();
+  const relMap = new Map();
+  let curVal = 0;
+
+  for (const p of all) {
+    const hr = new Date(Date.parse(p.t) - 3 * 3600e3).getUTCHours();
+    let val = p.ci;
+    if (munNorm) {
+      let found = p.m?.[municipio];
+      if (!found && p.m) {
+        for (const [k, v] of Object.entries(p.m)) {
+          if (normalizeName(k) === munNorm) { found = v; break; }
+        }
+      }
+      val = found ? Number(found[0] || 0) : 0;
+    }
+    curVal = val;
+    const slot = byHr.get(hr) || { sumCi: 0, maxCi: 0, samples: 0 };
+    slot.sumCi += val;
+    if (val > slot.maxCi) slot.maxCi = val;
+    slot.samples++;
+    byHr.set(hr, slot);
+
+    if (!munNorm && p.m) {
+      for (const [city, arr] of Object.entries(p.m)) {
+        const ci = Number(arr?.[0] || 0);
+        const r = relMap.get(city) || { municipio: city, sumCi: 0, peakCi: 0, critSamples: 0, samples: 0 };
+        r.sumCi += ci;
+        if (ci > r.peakCi) r.peakCi = ci;
+        if (ci >= 100) r.critSamples++;
+        r.samples++;
+        relMap.set(city, r);
+      }
+    }
+  }
+
+  const hourlyProfile = [];
+  let worstHour = null;
+  let bestHour = null;
+  for (let h = 0; h < 24; h++) {
+    const slot = byHr.get(h);
+    const samples = Number(slot?.samples || 0);
+    const entry = {
+      hour: h,
+      label: `${String(h).padStart(2, '0')}h`,
+      avgClients: samples > 0 ? Math.round(slot.sumCi / samples) : 0,
+      maxClients: Number(slot?.maxCi || 0),
+      samples
+    };
+    hourlyProfile.push(entry);
+    if (entry.samples > 0) {
+      if (!worstHour || entry.avgClients > worstHour.avgClients) worstHour = entry;
+      if (!bestHour || entry.avgClients < bestHour.avgClients) bestHour = entry;
+    }
+  }
+
+  const nowBrtHour = new Date(Date.now() - 3 * 3600e3).getUTCHours();
+  const curHrSlot = hourlyProfile[nowBrtHour];
+  let anomaly = null;
+  if (curHrSlot && curHrSlot.samples >= 2 && curHrSlot.avgClients > 0) {
+    const pct = Math.round(((curVal - curHrSlot.avgClients) / curHrSlot.avgClients) * 100);
+    const ratio = Number((curVal / curHrSlot.avgClients).toFixed(2));
+    const level = ratio >= 1.5 ? 'critico' : ratio >= 1.18 ? 'acima' : ratio <= 0.82 ? 'abaixo' : 'normal';
+    anomaly = { hourLabel: curHrSlot.label, current: curVal, hourAvg: curHrSlot.avgClients, vsNormalPct: pct, ratio, level };
+  }
+
+  const firstAt = all[0]?.t || null;
+  const lastAt = all[all.length - 1]?.t || null;
+  const spanHours = firstAt && lastAt ? Number(((Date.parse(lastAt) - Date.parse(firstAt)) / 3600e3).toFixed(1)) : 0;
+  const totalSnapCount = Math.max(1, all.length);
+  const hoursPerSample = spanHours > 0 ? Math.min(1, Math.max(0.08, spanHours / totalSnapCount)) : 0.25;
+
+  const cityReliability = Array.from(relMap.values())
+    .map(r => ({
+      municipio: r.municipio,
+      avgClients: r.samples > 0 ? Math.round(r.sumCi / r.samples) : 0,
+      peakClients: r.peakCi,
+      hoursCrit100: Number((r.critSamples * hoursPerSample).toFixed(1)),
+      reliabilityPct: Number((100 - Math.min(100, (r.critSamples / totalSnapCount) * 100)).toFixed(1)),
+      samples: r.samples
+    }))
+    .sort((a, b) => b.avgClients - a.avgClients || b.peakClients - a.peakClients)
+    .slice(0, 12);
+
+  const recent = all.slice(-14);
+  const bulletinFeed = [];
+  for (let i = 0; i < recent.length; i++) {
+    const b = recent[i];
+    const prev = i > 0 ? recent[i - 1] : null;
+    bulletinFeed.push({
+      enelLastUpdate: b.u,
+      collectedAt: b.t,
+      clients: b.ci,
+      occ: b.oc,
+      crews: b.eq,
+      deltaClients: prev ? b.ci - prev.ci : 0
+    });
+  }
+
+  return {
+    days: safeDays,
+    municipio: municipio || null,
+    edgeFallback: true,
+    stats: { totalSnapshots: all.length, spanHours, firstAt, lastAt },
+    hourlyProfile,
+    worstHour,
+    bestHour,
+    anomaly,
+    cityReliability,
+    bulletinFeed: bulletinFeed.reverse().slice(0, 12)
+  };
+}
+
 export default {
   async scheduled(controller, env, ctx) {
     ctx.waitUntil(
-      collectAndPersist(env, `cron:${controller.cron}`).catch(err => {
+      runCollectSingleFlight(env, `cron:${controller.cron}`).catch(err => {
         console.error(JSON.stringify({ event: 'cron_error', cron: controller.cron, error: err.message }));
       })
     );
@@ -1435,40 +2016,65 @@ export default {
     try {
       if ((pathname === '/' || pathname === '/api/health') && request.method === 'GET') {
         return serveEdgeCached(request, ctx, 30, 15, async () => {
-          const hmRow = await env.DB.prepare("SELECT value FROM kv_store WHERE key = 'health_meta'").first();
-          let hm = hmRow?.value ? JSON.parse(hmRow.value) : null;
-          if (!hm) {
-            const latestRow = await env.DB.prepare('SELECT collected_at, enel_last_update FROM snapshots ORDER BY id DESC LIMIT 1').first();
-            hm = { collectedAt: latestRow?.collected_at || null, lastCheckedAt: latestRow?.collected_at || null, enelLastUpdate: latestRow?.enel_last_update || '', snapshotCount: 0 };
+          if (!isD1BlockedNow()) {
+            try {
+              const hmRow = await env.DB.prepare("SELECT value FROM kv_store WHERE key = 'health_meta'").first();
+              let hm = hmRow?.value ? JSON.parse(hmRow.value) : null;
+              if (!hm) {
+                const latestRow = await env.DB.prepare('SELECT collected_at, enel_last_update FROM snapshots ORDER BY id DESC LIMIT 1').first();
+                hm = { collectedAt: latestRow?.collected_at || null, lastCheckedAt: latestRow?.collected_at || null, enelLastUpdate: latestRow?.enel_last_update || '', snapshotCount: 0 };
+              }
+              MEM.health = hm;
+              return jsonResponse(buildHealthPayload(hm, false), 200, 30);
+            } catch (err) {
+              if (!noteD1Error(err)) throw err;
+            }
           }
-          const lastMs = hm.lastCheckedAt ? Date.parse(hm.lastCheckedAt) : (hm.collectedAt ? Date.parse(hm.collectedAt) : 0);
-          const nextPollInMs = Math.max(0, 5 * 60 * 1000 - (Date.now() - lastMs));
-          return jsonResponse({
-            ok: true,
-            service: 'enel-rj-monitor',
-            mode: 'cloudflare-d1',
-            d1Optimization: 'v6.3-ultra-lean',
-            cron: '*/5 * * * *',
-            collectedAt: hm.lastCheckedAt || hm.collectedAt || null,
-            enelLastUpdate: hm.enelLastUpdate || '',
-            nextPollInMs,
-            snapshotCount: Number(hm.snapshotCount || 0)
-          }, 200, 30);
+          return jsonResponse(buildHealthPayload(MEM.health, true), 200, 30);
         });
       }
 
       if (pathname === '/api/latest' && request.method === 'GET') {
         return serveEdgeCached(request, ctx, 300, 30, async () => {
-          const row = await env.DB.prepare("SELECT value, updated_at FROM kv_store WHERE key = 'latest_snapshot'").first();
-          if (row?.value) {
-            const etag = `W/"${row.updated_at}"`;
-            return new Response(row.value, {
+          if (!isD1BlockedNow()) {
+            try {
+              const row = await env.DB.prepare("SELECT value, updated_at FROM kv_store WHERE key = 'latest_snapshot'").first();
+              if (row?.value) {
+                // If D1 snapshot is older than 25m, verify Cron heartbeat (catches write-only quota blocks!)
+                const ageMs = Date.now() - Date.parse(row.updated_at || 0);
+                let d1WriteStale = false;
+                if (ageMs > 25 * 60 * 1000) {
+                  const hmRow = await env.DB.prepare("SELECT value FROM kv_store WHERE key = 'health_meta'").first().catch(() => null);
+                  const hm = hmRow?.value ? JSON.parse(hmRow.value) : null;
+                  const lastCheckMs = Date.parse(hm?.lastCheckedAt || hm?.collectedAt || row.updated_at || 0);
+                  if (Date.now() - lastCheckMs > 12 * 60 * 1000) d1WriteStale = true;
+                }
+                if (!d1WriteStale) {
+                  const etag = `W/"${row.updated_at}"`;
+                  return new Response(row.value, {
+                    status: 200,
+                    headers: { 'Content-Type': 'application/json; charset=utf-8', ETag: etag, ...CORS_HEADERS }
+                  });
+                }
+              }
+            } catch (err) {
+              if (!noteD1Error(err)) throw err;
+            }
+          }
+          // Edge Fallback: serve warm isolate snapshot if < 5 min old, else live-scrape straight from Enel RJ + ONS + INMET + Open-Meteo!
+          if (MEM.latest && (Date.now() - Date.parse(MEM.latest.collectedAt)) < 5 * 60 * 1000) {
+            return new Response(MEM.latest.json, {
               status: 200,
-              headers: { 'Content-Type': 'application/json; charset=utf-8', ETag: etag, ...CORS_HEADERS }
+              headers: { 'Content-Type': 'application/json; charset=utf-8', ETag: `W/"${MEM.latest.collectedAt}"`, ...CORS_HEADERS }
             });
           }
-          const fresh = await collectAndPersist(env, 'initial');
-          return jsonResponse(fresh.snapshot, 200, 30);
+          const fresh = await runCollectSingleFlight(env, 'live-edge-fallback');
+          const bodyStr = MEM.latest?.json || JSON.stringify(fresh.snapshot);
+          const ts = MEM.latest?.collectedAt || new Date().toISOString();
+          return new Response(bodyStr, {
+            status: 200,
+            headers: { 'Content-Type': 'application/json; charset=utf-8', ETag: `W/"${ts}"`, ...CORS_HEADERS }
+          });
         });
       }
 
@@ -1479,18 +2085,45 @@ export default {
         const q = url.searchParams.get('q') || '';
         if (!mun && !bairro && !tipo && !q) {
           return serveEdgeCached(request, ctx, 300, 30, async () => {
-            const row = await env.DB.prepare("SELECT value, updated_at FROM kv_store WHERE key = 'occurrences_latest'").first();
-            if (!row?.value) return jsonResponse({ total: 0, items: [] }, 200, 30);
-            const etag = `W/"${row.updated_at}"`;
-            return new Response(row.value, {
-              status: 200,
-              headers: { 'Content-Type': 'application/json; charset=utf-8', ETag: etag, ...CORS_HEADERS }
-            });
+            if (!isD1BlockedNow()) {
+              try {
+                const row = await env.DB.prepare("SELECT value, updated_at FROM kv_store WHERE key = 'occurrences_latest'").first();
+                if (row?.value) {
+                  const etag = `W/"${row.updated_at}"`;
+                  return new Response(row.value, {
+                    status: 200,
+                    headers: { 'Content-Type': 'application/json; charset=utf-8', ETag: etag, ...CORS_HEADERS }
+                  });
+                }
+              } catch (err) {
+                if (!noteD1Error(err)) throw err;
+              }
+            }
+            if (!MEM.occ || (Date.now() - Date.parse(MEM.occ.collectedAt)) >= 5 * 60 * 1000) {
+              await runCollectSingleFlight(env, 'occ-edge-fallback');
+            }
+            if (MEM.occ) {
+              return new Response(MEM.occ.json, {
+                status: 200,
+                headers: { 'Content-Type': 'application/json; charset=utf-8', ETag: `W/"${MEM.occ.collectedAt}"`, ...CORS_HEADERS }
+              });
+            }
+            return jsonResponse({ total: 0, items: [] }, 200, 30);
           });
         }
-        const row = await env.DB.prepare("SELECT value FROM kv_store WHERE key = 'occurrences_latest'").first();
-        if (!row?.value) return jsonResponse({ total: 0, items: [] });
-        const parsed = JSON.parse(row.value);
+        let parsed = null;
+        if (!isD1BlockedNow()) {
+          try {
+            const row = await env.DB.prepare("SELECT value FROM kv_store WHERE key = 'occurrences_latest'").first();
+            if (row?.value) parsed = JSON.parse(row.value);
+          } catch (err) {
+            if (!noteD1Error(err)) throw err;
+          }
+        }
+        if (!parsed) {
+          if (!MEM.occ) await runCollectSingleFlight(env, 'occ-filter-fallback');
+          parsed = MEM.occ?.payload || { total: 0, items: [] };
+        }
         let items = parsed.items || [];
         if (mun) items = items.filter(i => normalizeName(i.m) === normalizeName(mun));
         if (bairro) items = items.filter(i => normalizeName(i.b).includes(normalizeName(bairro)));
@@ -1508,17 +2141,25 @@ export default {
         const municipio = url.searchParams.get('municipio') || '';
         const spark = url.searchParams.get('spark') === '1';
         return serveEdgeCached(request, ctx, 300, 45, async () => {
-          if (range === '24h' && !municipio && spark) {
-            const cached = await env.DB.prepare("SELECT value FROM kv_store WHERE key = 'history_24h_spark'").first();
-            if (cached?.value) {
-              return new Response(cached.value, {
-                status: 200,
-                headers: { 'Content-Type': 'application/json; charset=utf-8', ...CORS_HEADERS }
-              });
+          if (!isD1BlockedNow()) {
+            try {
+              if (range === '24h' && !municipio && spark) {
+                const cached = await env.DB.prepare("SELECT value FROM kv_store WHERE key = 'history_24h_spark'").first();
+                if (cached?.value) {
+                  return new Response(cached.value, {
+                    status: 200,
+                    headers: { 'Content-Type': 'application/json; charset=utf-8', ...CORS_HEADERS }
+                  });
+                }
+              }
+              const data = await queryD1History(env, range, municipio, spark);
+              return jsonResponse(data, 200, 45);
+            } catch (err) {
+              if (!noteD1Error(err)) throw err;
             }
           }
-          const data = await queryD1History(env, range, municipio, spark);
-          return jsonResponse(data, 200, 45);
+          const fb = await loadFallbackHistory(range, municipio, spark);
+          return jsonResponse(fb, 200, 45);
         });
       }
 
@@ -1526,91 +2167,141 @@ export default {
         const days = url.searchParams.get('days') || '7';
         const municipio = url.searchParams.get('municipio') || '';
         return serveEdgeCached(request, ctx, 300, 60, async () => {
-          if ((days === '7' || !days) && !municipio) {
-            const cached = await env.DB.prepare("SELECT value FROM kv_store WHERE key = 'analytics_global_7d'").first();
-            if (cached?.value) {
-              return new Response(cached.value, {
-                status: 200,
-                headers: { 'Content-Type': 'application/json; charset=utf-8', ...CORS_HEADERS }
-              });
+          if (!isD1BlockedNow()) {
+            try {
+              if ((days === '7' || !days) && !municipio) {
+                const cached = await env.DB.prepare("SELECT value FROM kv_store WHERE key = 'analytics_global_7d'").first();
+                if (cached?.value) {
+                  return new Response(cached.value, {
+                    status: 200,
+                    headers: { 'Content-Type': 'application/json; charset=utf-8', ...CORS_HEADERS }
+                  });
+                }
+              }
+              const data = await queryD1Analytics(env, days, municipio, false);
+              return jsonResponse(data, 200, 60);
+            } catch (err) {
+              if (!noteD1Error(err)) throw err;
             }
           }
-          const data = await queryD1Analytics(env, days, municipio, false);
-          return jsonResponse(data, 200, 60);
+          const fb = await buildFallbackAnalytics(days, municipio);
+          return jsonResponse(fb, 200, 60);
         });
       }
 
       if (pathname === '/api/refresh' && request.method === 'POST') {
-        // Cooldown guard using 1-row kv_store health_meta (zero snapshot scan!)
-        const hmRow = await env.DB.prepare("SELECT value FROM kv_store WHERE key = 'health_meta'").first();
-        const hm = hmRow?.value ? JSON.parse(hmRow.value) : null;
+        // Cooldown guard using 1-row kv_store health_meta (or MEM.health in fallback mode!)
+        let hm = MEM.health;
+        if (!isD1BlockedNow()) {
+          try {
+            const hmRow = await env.DB.prepare("SELECT value FROM kv_store WHERE key = 'health_meta'").first();
+            if (hmRow?.value) hm = JSON.parse(hmRow.value);
+          } catch (err) {
+            noteD1Error(err);
+          }
+        }
         const lastCheckIso = hm?.lastCheckedAt || hm?.collectedAt || null;
         const ageMs = lastCheckIso ? (Date.now() - Date.parse(lastCheckIso)) : Infinity;
-        if (ageMs < 45 * 1000 && hm?.v63Ready) {
-          return jsonResponse({ ok: true, throttled: true, ageSec: Math.round(ageMs / 1000), checkedAt: lastCheckIso, enelLastUpdate: hm?.enelLastUpdate || '' });
+        if (ageMs < 45 * 1000 && (hm?.v65Ready || isD1BlockedNow())) {
+          return jsonResponse({ ok: true, throttled: true, edgeFallback: isD1BlockedNow(), ageSec: Math.round(ageMs / 1000), checkedAt: lastCheckIso, enelLastUpdate: hm?.enelLastUpdate || '' });
         }
-        const res = await collectAndPersist(env, 'manual');
+        const res = await runCollectSingleFlight(env, 'manual');
         return jsonResponse(res);
       }
 
-      // Cloud-synced Personal Outage Diary (shared across PC & Android!)
+      // Cloud-synced Personal Outage Diary (shared across PC & Android; preserves localStorage cleanly during D1 fallback!)
       if (pathname === '/api/diary' && request.method === 'GET') {
-        const res = await env.DB.prepare('SELECT * FROM diary_entries ORDER BY started_at DESC LIMIT 500').all();
-        return jsonResponse({ entries: res.results || [] });
+        if (!isD1BlockedNow()) {
+          try {
+            const res = await env.DB.prepare('SELECT * FROM diary_entries ORDER BY started_at DESC LIMIT 500').all();
+            return jsonResponse({ entries: res.results || [] });
+          } catch (err) {
+            if (!noteD1Error(err)) throw err;
+          }
+        }
+        return jsonResponse({ ok: true, edgeFallback: true, entries: null });
       }
 
       if (pathname === '/api/diary' && request.method === 'POST') {
         const body = await request.json();
         const id = body.id || crypto.randomUUID();
         const now = new Date().toISOString();
-        await env.DB.prepare(`
-          INSERT INTO diary_entries (
-            id, started_at, ended_at, municipio, bairro, protocol, notes,
-            enel_affected, enel_cause, enel_occurrence_num, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-          ON CONFLICT(id) DO UPDATE SET
-            started_at=excluded.started_at, ended_at=excluded.ended_at,
-            municipio=excluded.municipio, bairro=excluded.bairro,
-            protocol=excluded.protocol, notes=excluded.notes
-        `).bind(
-          id, body.started_at || now, body.ended_at || null,
-          String(body.municipio || 'Não informado').trim(),
-          String(body.bairro || '').trim(),
-          String(body.protocol || '').trim(),
-          String(body.notes || '').trim(),
-          Number(body.enel_affected) || 0,
-          String(body.enel_cause || '').trim(),
-          String(body.enel_occurrence_num || '').trim(),
-          body.created_at || now
-        ).run();
-        const entry = await env.DB.prepare('SELECT * FROM diary_entries WHERE id = ?').bind(id).first();
-        return jsonResponse({ entry }, 201);
+        if (!isD1BlockedNow()) {
+          try {
+            await env.DB.prepare(`
+              INSERT INTO diary_entries (
+                id, started_at, ended_at, municipio, bairro, protocol, notes,
+                enel_affected, enel_cause, enel_occurrence_num, created_at
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+              ON CONFLICT(id) DO UPDATE SET
+                started_at=excluded.started_at, ended_at=excluded.ended_at,
+                municipio=excluded.municipio, bairro=excluded.bairro,
+                protocol=excluded.protocol, notes=excluded.notes
+            `).bind(
+              id, body.started_at || now, body.ended_at || null,
+              String(body.municipio || 'Não informado').trim(),
+              String(body.bairro || '').trim(),
+              String(body.protocol || '').trim(),
+              String(body.notes || '').trim(),
+              Number(body.enel_affected) || 0,
+              String(body.enel_cause || '').trim(),
+              String(body.enel_occurrence_num || '').trim(),
+              body.created_at || now
+            ).run();
+            const entry = await env.DB.prepare('SELECT * FROM diary_entries WHERE id = ?').bind(id).first();
+            return jsonResponse({ entry }, 201);
+          } catch (err) {
+            if (!noteD1Error(err)) throw err;
+          }
+        }
+        return jsonResponse({ ok: true, edgeFallback: true, localOnly: true, entry: { ...body, id } }, 202);
       }
 
       if (pathname.startsWith('/api/diary/') && request.method === 'PATCH') {
         const id = decodeURIComponent(pathname.slice('/api/diary/'.length));
         const body = await request.json();
-        const existing = await env.DB.prepare('SELECT * FROM diary_entries WHERE id = ?').bind(id).first();
-        if (!existing) return jsonResponse({ error: 'Registro não encontrado' }, 404);
-        const endedAt = body.ended_at !== undefined ? body.ended_at : existing.ended_at;
-        const protocol = body.protocol !== undefined ? String(body.protocol) : existing.protocol;
-        const notes = body.notes !== undefined ? String(body.notes) : existing.notes;
-        await env.DB.prepare('UPDATE diary_entries SET ended_at = ?, protocol = ?, notes = ? WHERE id = ?')
-          .bind(endedAt, protocol, notes, id).run();
-        const entry = await env.DB.prepare('SELECT * FROM diary_entries WHERE id = ?').bind(id).first();
-        return jsonResponse({ entry });
+        if (!isD1BlockedNow()) {
+          try {
+            const existing = await env.DB.prepare('SELECT * FROM diary_entries WHERE id = ?').bind(id).first();
+            if (!existing) return jsonResponse({ error: 'Registro não encontrado' }, 404);
+            const endedAt = body.ended_at !== undefined ? body.ended_at : existing.ended_at;
+            const protocol = body.protocol !== undefined ? String(body.protocol) : existing.protocol;
+            const notes = body.notes !== undefined ? String(body.notes) : existing.notes;
+            await env.DB.prepare('UPDATE diary_entries SET ended_at = ?, protocol = ?, notes = ? WHERE id = ?')
+              .bind(endedAt, protocol, notes, id).run();
+            const entry = await env.DB.prepare('SELECT * FROM diary_entries WHERE id = ?').bind(id).first();
+            return jsonResponse({ entry });
+          } catch (err) {
+            if (!noteD1Error(err)) throw err;
+          }
+        }
+        return jsonResponse({ ok: true, edgeFallback: true, localOnly: true }, 202);
       }
 
       if (pathname.startsWith('/api/diary/') && request.method === 'DELETE') {
         const id = decodeURIComponent(pathname.slice('/api/diary/'.length));
-        await env.DB.prepare('DELETE FROM diary_entries WHERE id = ?').bind(id).run();
-        return jsonResponse({ deleted: id });
+        if (!isD1BlockedNow()) {
+          try {
+            await env.DB.prepare('DELETE FROM diary_entries WHERE id = ?').bind(id).run();
+            return jsonResponse({ deleted: id });
+          } catch (err) {
+            if (!noteD1Error(err)) throw err;
+          }
+        }
+        return jsonResponse({ ok: true, edgeFallback: true, localOnly: true, deleted: id }, 202);
       }
 
-      // Cloud-synced Favorites (shared across PC & Android!)
+      // Cloud-synced Favorites (shared across PC & Android; preserves localStorage cleanly during D1 fallback!)
       if (pathname === '/api/favorites' && request.method === 'GET') {
-        const res = await env.DB.prepare('SELECT * FROM favorites ORDER BY created_at ASC').all();
-        return jsonResponse({ favorites: res.results || [] });
+        if (!isD1BlockedNow()) {
+          try {
+            const res = await env.DB.prepare('SELECT * FROM favorites ORDER BY created_at ASC').all();
+            return jsonResponse({ favorites: res.results || [] });
+          } catch (err) {
+            if (!noteD1Error(err)) throw err;
+          }
+        }
+        return jsonResponse({ ok: true, edgeFallback: true, favorites: null });
       }
 
       if (pathname === '/api/favorites' && request.method === 'POST') {
@@ -1620,19 +2311,33 @@ export default {
         if (!municipio) return jsonResponse({ error: 'municipio obrigatório' }, 400);
         const id = body.id || `${normalizeName(municipio)}::${normalizeName(bairro)}`;
         const now = new Date().toISOString();
-        await env.DB.prepare(`
-          INSERT INTO favorites (id, municipio, bairro, alert_enabled, created_at)
-          VALUES (?, ?, ?, ?, ?)
-          ON CONFLICT(id) DO UPDATE SET alert_enabled=excluded.alert_enabled
-        `).bind(id, municipio, bairro, body.alert_enabled === false ? 0 : 1, now).run();
-        const favorite = await env.DB.prepare('SELECT * FROM favorites WHERE id = ?').bind(id).first();
-        return jsonResponse({ favorite }, 201);
+        if (!isD1BlockedNow()) {
+          try {
+            await env.DB.prepare(`
+              INSERT INTO favorites (id, municipio, bairro, alert_enabled, created_at)
+              VALUES (?, ?, ?, ?, ?)
+              ON CONFLICT(id) DO UPDATE SET alert_enabled=excluded.alert_enabled
+            `).bind(id, municipio, bairro, body.alert_enabled === false ? 0 : 1, now).run();
+            const favorite = await env.DB.prepare('SELECT * FROM favorites WHERE id = ?').bind(id).first();
+            return jsonResponse({ favorite }, 201);
+          } catch (err) {
+            if (!noteD1Error(err)) throw err;
+          }
+        }
+        return jsonResponse({ ok: true, edgeFallback: true, localOnly: true, favorite: { id, municipio, bairro, alert_enabled: body.alert_enabled === false ? 0 : 1, created_at: now } }, 202);
       }
 
       if (pathname.startsWith('/api/favorites/') && request.method === 'DELETE') {
         const id = decodeURIComponent(pathname.slice('/api/favorites/'.length));
-        await env.DB.prepare('DELETE FROM favorites WHERE id = ?').bind(id).run();
-        return jsonResponse({ deleted: id });
+        if (!isD1BlockedNow()) {
+          try {
+            await env.DB.prepare('DELETE FROM favorites WHERE id = ?').bind(id).run();
+            return jsonResponse({ deleted: id });
+          } catch (err) {
+            if (!noteD1Error(err)) throw err;
+          }
+        }
+        return jsonResponse({ ok: true, edgeFallback: true, localOnly: true, deleted: id }, 202);
       }
 
       return jsonResponse({ error: 'Not Found' }, 404);
