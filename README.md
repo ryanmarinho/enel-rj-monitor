@@ -4,7 +4,7 @@ Painel interativo e **PWA (Progressive Web App)** para monitoramento em tempo re
 
 ## Funcionalidades
 
-- **Coleta 24/7 na Cloudflare Edge (`*/5 * * * *`) + ETag 304**: dados oficiais da Enel RJ, balanço energético do **ONS**, alertas ativos do **INMET** e clima das 7 regiões do RJ persistidos no banco **Cloudflare D1** (90 dias de retenção), sem depender de PC ligado.
+- **Coleta 24/7 na Cloudflare Edge (`*/5 * * * *`) + Edge Cache + ETag 304**: dados oficiais da Enel RJ, balanço energético do **ONS**, alertas ativos do **INMET** e clima das 7 regiões do RJ persistidos no **Cloudflare D1** com índices de cobertura, pré-computação em `kv_store`, deduplicação automática de boletins, cache de borda (`0 rows_read` em cache hit) e boot paralelo instantâneo com carregamento sob demanda do `Chart.js`.
 - **Inteligência Operacional & Pulso da Rede**: *Health Score* (`0–100`), anomalia em tempo real (*agora vs média histórica da mesma hora*), velocidade de restabelecimento + **ETA estimado de normalização**, comparativo boletim-a-boletim com tags **`🆕 NOVA`** / **`📈 +N`** e pipeline de equipes em campo.
 - **ONS + Clima & Risco Elétrico 12h**: carga instantânea Sudeste/CO e SIN (MW), mix de geração (Hidráulica, Itaipu, Térmica, Nuclear Angra 1 & 2, Eólica/Solar), sensação térmica, índice **CAPE (risco de tempestade/raios)** e grade horária de risco das próximas 12h por macrorregião.
 - **Inteligência Histórica D1 (`/api/analytics`)**: perfil de quedas por **hora do dia (00h–23h Brasília)** para o RJ ou cidade selecionada, **Ranking de Reincidência & Estabilidade (7 dias)** e **Linha do Tempo de Boletins Oficiais Enel**.

@@ -1,4 +1,4 @@
-/* Monitor Enel RJ v6.0 — Frontend App (Cloudflare 24/7 + ONS + Storm CAPE + D1 Analytics) */
+/* Monitor Enel RJ v6.2 — Lean Edge + Instant Parallel Boot + Lazy Chart.js */
 
 const CLOUDFLARE_API = 'https://enel-rj-monitor.ryanmarinho.workers.dev';
 const CLOUD_RAW_BASE = 'https://raw.githubusercontent.com/ryanmarinho/enel-rj-monitor/data';
@@ -147,8 +147,27 @@ const state = {
   analytics: null,
   lastSnapEtag: '',
   lastOccEtag: '',
+  lastCheckedAt: null,
+  lastSavedEnelUpdate: '',
+  dirty: { cidades: true, ocorrencias: true, historico: true, diario: true },
+  chartJsPromise: null,
   deferredInstallPrompt: null
 };
+
+function ensureChartJs() {
+  if (typeof Chart !== 'undefined') return Promise.resolve(true);
+  if (state.chartJsPromise) return state.chartJsPromise;
+  state.chartJsPromise = new Promise(resolve => {
+    const s = document.createElement('script');
+    s.src = 'https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js';
+    s.crossOrigin = '';
+    s.async = true;
+    s.onload = () => resolve(true);
+    s.onerror = () => { state.chartJsPromise = null; resolve(false); };
+    document.head.appendChild(s);
+  });
+  return state.chartJsPromise;
+}
 
 const $ = id => document.getElementById(id);
 
@@ -350,41 +369,45 @@ async function fetchJsonWithTimeout(url, timeoutMs = 8000, options = {}) {
   }
 }
 
+function syncHealthMetaBackground() {
+  if (state.mode !== 'cloudflare-d1') return;
+  fetchJsonWithTimeout(`${CLOUDFLARE_API}/api/health`, 4000).then(cf => {
+    if (!cf?.ok) return;
+    if (cf.collectedAt) state.lastCheckedAt = cf.collectedAt;
+    if (cf.nextPollInMs > 0) state.nextRefreshAt = Date.now() + cf.nextPollInMs + 2500;
+    updateDataAgeBadge();
+  }).catch(() => {});
+}
+
 async function detectMode() {
-  // 1. If running on localhost / LAN, prefer local SQLite daemon when available
-  if (!location.hostname.endsWith('.github.io')) {
-    try {
-      const health = await fetchJsonWithTimeout('./api/health', 2000);
-      if (health?.ok && health.mode === 'local-sqlite') {
-        state.mode = 'local-sqlite';
-        restoreModeBadge();
-        if (health.nextPollInMs > 0) {
-          state.nextRefreshAt = Date.now() + health.nextPollInMs + 2500;
-        }
-        $('diary-sync-status').textContent = 'SQLite + Navegador';
-        return;
-      }
-    } catch {}
+  // 1. On production GitHub Pages, assume Cloudflare 24/7 immediately (eliminates serial RTT waterfall!)
+  if (location.hostname.endsWith('.github.io')) {
+    state.mode = 'cloudflare-d1';
+    restoreModeBadge();
+    $('diary-sync-status').textContent = 'Cloudflare D1 (PC + Android)';
+    syncHealthMetaBackground();
+    return;
   }
 
-  // 2. Connect to 24/7 Cloudflare Workers + D1 Edge API (PC-independent, Cron 5 min)
+  // 2. If running on localhost / LAN, prefer local SQLite daemon when available
   try {
-    const cf = await fetchJsonWithTimeout(`${CLOUDFLARE_API}/api/health`, 4000);
-    if (cf?.ok && cf.mode === 'cloudflare-d1') {
-      state.mode = 'cloudflare-d1';
+    const health = await fetchJsonWithTimeout('./api/health', 2000);
+    if (health?.ok && health.mode === 'local-sqlite') {
+      state.mode = 'local-sqlite';
       restoreModeBadge();
-      if (cf.nextPollInMs > 0) {
-        state.nextRefreshAt = Date.now() + cf.nextPollInMs + 2500;
+      if (health.nextPollInMs > 0) {
+        state.nextRefreshAt = Date.now() + health.nextPollInMs + 2500;
       }
-      $('diary-sync-status').textContent = 'Cloudflare D1 (PC + Android)';
+      $('diary-sync-status').textContent = 'SQLite + Navegador';
       return;
     }
   } catch {}
 
-  // 3. Fallback to static GitHub data branch
-  state.mode = 'cloud';
+  // 3. Connect to 24/7 Cloudflare Workers + D1 Edge API
+  state.mode = 'cloudflare-d1';
   restoreModeBadge();
-  $('diary-sync-status').textContent = 'Navegador (PWA)';
+  $('diary-sync-status').textContent = 'Cloudflare D1 (PC + Android)';
+  syncHealthMetaBackground();
 }
 
 function updateLiveBadge(text, kind) {
@@ -441,6 +464,9 @@ async function loadData(forceLive = false) {
   const prevEnelUpdate = state.snapshot?.meta?.enelLastUpdate || '';
 
   try {
+    let histPromise = null;
+    let analyticsPromise = null;
+
     if (hasBackendApi()) {
       try {
         if (forceLive) {
@@ -449,8 +475,20 @@ async function loadData(forceLive = false) {
               ? 'Consultando Enel RJ, ONS, INMET e Clima via Cloudflare Edge...'
               : 'Consultando Enel RJ, INMET e Clima ao vivo...'
           );
-          await fetchJsonWithTimeout(apiUrl('/api/refresh'), 35000, { method: 'POST' });
+          const refRes = await fetchJsonWithTimeout(apiUrl('/api/refresh'), 35000, { method: 'POST' });
+          if (refRes?.checkedAt) state.lastCheckedAt = refRes.checkedAt;
+          if (refRes?.unchanged && state.snapshot) {
+            // Fast path: Enel bulletin unchanged — skip re-downloading 330KB!
+            state.lastFetchAt = Date.now();
+            state.nextRefreshAt = Date.now() + POLL_MS;
+            updateDataAgeBadge();
+            showToast(`Verificado agora — último boletim Enel continua ${refRes.enelLastUpdate || prevEnelUpdate}.`);
+            return;
+          }
         }
+        // Single parallel burst: latest + occurrences + history + analytics simultaneously!
+        histPromise = loadHistory();
+        analyticsPromise = loadAnalytics();
         const [snapRes, occRes] = await Promise.all([
           fetchJsonWithEtag(apiUrl('/api/latest'), 12000, forceLive ? '' : state.lastSnapEtag),
           fetchJsonWithEtag(apiUrl('/api/occurrences'), 12000, forceLive ? '' : state.lastOccEtag)
@@ -463,15 +501,19 @@ async function loadData(forceLive = false) {
           state.occurrences = occRes.data.items || [];
           state.lastOccEtag = occRes.etag;
         }
+        if (!forceLive && state.mode === 'cloudflare-d1') syncHealthMetaBackground();
       } catch (apiErr) {
         if (state.mode === 'cloudflare-d1') {
           console.warn('Cloudflare API indisponível temporariamente, usando fallback GitHub:', apiErr);
+          state.mode = 'cloud';
+          restoreModeBadge();
           const [snap, occ] = await Promise.all([
             fetchFreshestCloudJson('latest.json', forceLive),
             fetchFreshestCloudJson('occurrences.json', forceLive)
           ]);
           state.snapshot = snap;
           state.occurrences = occ.items || [];
+          histPromise = loadHistory();
         } else {
           throw apiErr;
         }
@@ -483,12 +525,17 @@ async function loadData(forceLive = false) {
       ]);
       state.snapshot = snap;
       state.occurrences = occ.items || [];
+      histPromise = loadHistory();
     }
 
-    try {
-      localStorage.setItem(LS.lastSnap, JSON.stringify(state.snapshot));
-      localStorage.setItem(LS.lastOcc, JSON.stringify(state.occurrences.slice(0, 600)));
-    } catch {}
+    const curEnelKey = `${state.snapshot?.meta?.enelLastUpdate || ''}|${state.snapshot?.meta?.collectedAt || ''}`;
+    if (curEnelKey && curEnelKey !== state.lastSavedEnelUpdate) {
+      state.lastSavedEnelUpdate = curEnelKey;
+      try {
+        localStorage.setItem(LS.lastSnap, JSON.stringify(state.snapshot));
+        localStorage.setItem(LS.lastOcc, JSON.stringify(state.occurrences.slice(0, 600)));
+      } catch {}
+    }
 
     $('status-banner').hidden = true;
     restoreModeBadge();
@@ -497,7 +544,7 @@ async function loadData(forceLive = false) {
 
     checkFavoriteAlerts();
     renderAll();
-    await Promise.all([loadHistory(), loadAnalytics()]);
+    await Promise.all([histPromise, analyticsPromise].filter(Boolean));
 
     if (forceLive) {
       const curEnelUpdate = state.snapshot?.meta?.enelLastUpdate || '';
@@ -591,7 +638,8 @@ async function loadHistory() {
       }
     }
     populateCompareCityDropdown();
-    renderCharts();
+    state.dirty.historico = true;
+    if (isTabVisible('historico')) renderCharts();
   } catch (err) {
     console.warn('Falha ao carregar histórico:', err);
   }
@@ -604,7 +652,8 @@ async function loadAnalytics() {
     if (state.selectedMunicipio) p.set('municipio', state.selectedMunicipio);
     state.analytics = await fetchJsonWithTimeout(`${CLOUDFLARE_API}/api/analytics?${p}`, 8000);
     renderAnomalyPill();
-    renderAnalyticsSection();
+    state.dirty.historico = true;
+    if (isTabVisible('historico')) renderAnalyticsSection();
   } catch (err) {
     console.warn('Falha ao carregar analytics D1:', err);
   }
@@ -1120,7 +1169,7 @@ function renderKpis() {
 }
 
 function updateDataAgeBadge() {
-  const iso = state.snapshot?.meta?.collectedAt;
+  const iso = state.lastCheckedAt || state.snapshot?.meta?.collectedAt;
   const el = $('kpi-age-label');
   const sub = $('kpi-collected-sub');
   if (!el || !iso) return;
@@ -1908,7 +1957,7 @@ async function drillIntoMunicipioOnMap(munObj) {
         const p = feature.properties || {};
         const reg = regById.get(String(p.CD_LOCALIDADE));
         const bInfo = baiByNorm.get(normalize(p.NM_LOCALIDADE));
-        const regTotal = reg ? (reg.b1 + reg.b3 + reg.b6 + reg.b12 + reg.b24 + reg.b48) : 0;
+        const regTotal = reg ? (reg.t ?? ((reg.b1 || 0) + (reg.b3 || 0) + (reg.b6 || 0) + (reg.b12 || 0) + (reg.b24 || 0) + (reg.b48 || 0))) : 0;
         const count = Math.max(bInfo?.afetados || 0, regTotal);
         const isSelected = state.selectedBairro && normalize(p.NM_LOCALIDADE) === normalize(state.selectedBairro);
         return {
@@ -1923,7 +1972,7 @@ async function drillIntoMunicipioOnMap(munObj) {
         const bName = p.NM_LOCALIDADE || 'Bairro';
         const reg = regById.get(String(p.CD_LOCALIDADE));
         const bInfo = baiByNorm.get(normalize(bName));
-        const regTotal = reg ? (reg.b1 + reg.b3 + reg.b6 + reg.b12 + reg.b24 + reg.b48) : 0;
+        const regTotal = reg ? (reg.t ?? ((reg.b1 || 0) + (reg.b3 || 0) + (reg.b6 || 0) + (reg.b12 || 0) + (reg.b24 || 0) + (reg.b48 || 0))) : 0;
         const count = Math.max(bInfo?.afetados || 0, regTotal);
 
         const html = `
@@ -2243,8 +2292,13 @@ function renderOccurrences() {
 /*                             HISTORY & CHARTS                               */
 /* ========================================================================== */
 
-function renderCharts() {
-  if (!state.snapshot || typeof Chart === 'undefined') return;
+async function renderCharts() {
+  if (!state.snapshot) return;
+  if (typeof Chart === 'undefined') {
+    const ok = await ensureChartJs();
+    if (!ok || typeof Chart === 'undefined') return;
+  }
+  state.dirty.historico = false;
   const isDark = document.documentElement.getAttribute('data-theme') === 'dark';
   const gridColor = isDark ? 'rgba(148, 163, 184, 0.14)' : 'rgba(15, 23, 42, 0.08)';
   const tickColor = isDark ? '#94a3b8' : '#64748b';
@@ -2496,9 +2550,13 @@ function renderAnalyticsSection() {
   const bGrid = $('analytics-bottom-grid');
   if (!hCard || !bGrid) return;
 
-  if (!an || !an.hourlyProfile?.length || typeof Chart === 'undefined') {
+  if (!an || !an.hourlyProfile?.length) {
     hCard.hidden = true;
     bGrid.hidden = true;
+    return;
+  }
+  if (typeof Chart === 'undefined') {
+    ensureChartJs().then(ok => { if (ok && isTabVisible('historico')) renderAnalyticsSection(); });
     return;
   }
 
@@ -2810,6 +2868,27 @@ function downloadCsv(filename, headers, rows) {
 /*                              NAVIGATION & EVENTS                           */
 /* ========================================================================== */
 
+function isTabVisible(tab) {
+  const isMobile = window.matchMedia('(max-width: 960px)').matches;
+  return isMobile ? state.mobileTab === tab : state.activeTab === tab;
+}
+
+function flushTabRender(tab) {
+  if (!state.snapshot) return;
+  if (tab === 'cidades' && state.dirty.cidades) {
+    state.dirty.cidades = false;
+    renderRegionsAndCities();
+  } else if (tab === 'ocorrencias' && state.dirty.ocorrencias) {
+    state.dirty.ocorrencias = false;
+    renderOccurrences();
+  } else if (tab === 'historico' && state.dirty.historico) {
+    renderCharts();
+  } else if (tab === 'diario' && state.dirty.diario) {
+    state.dirty.diario = false;
+    renderDiary();
+  }
+}
+
 function switchTab(tab) {
   state.activeTab = tab;
   document.querySelectorAll('.tab-btn').forEach(b => b.classList.toggle('is-active', b.dataset.tab === tab));
@@ -2820,8 +2899,7 @@ function switchTab(tab) {
   const activePanel = tab === 'resumo' ? $('panel-resumo') : $(`panel-${tab}`);
   if (activePanel && activePanel.scrollTo) activePanel.scrollTo({ top: 0, behavior: 'instant' });
   if (tab === 'mapa' && state.map) setTimeout(() => state.map.invalidateSize(), 80);
-  if (tab === 'historico') renderCharts();
-  if (tab === 'cidades') renderRegionsAndCities();
+  flushTabRender(tab);
 }
 
 function switchMobileTab(tab) {
@@ -2836,8 +2914,7 @@ function switchMobileTab(tab) {
   const activePanel = tab === 'resumo' ? $('panel-resumo') : $(`panel-${tab}`);
   if (activePanel && activePanel.scrollTo) activePanel.scrollTo({ top: 0, behavior: 'instant' });
   if (tab === 'mapa' && state.map) setTimeout(() => state.map.invalidateSize(), 80);
-  if (tab === 'historico') renderCharts();
-  if (tab === 'cidades') renderRegionsAndCities();
+  flushTabRender(tab);
 }
 
 function renderAll() {
@@ -2845,9 +2922,15 @@ function renderAll() {
   renderScopeHeader();
   renderFavorites();
   renderKpis();
-  renderRegionsAndCities();
-  renderOccurrences();
-  renderDiary();
+
+  // Lazy tab rendering: only build DOM/Charts for the currently visible tab!
+  state.dirty.cidades = true;
+  state.dirty.ocorrencias = true;
+  state.dirty.historico = true;
+  state.dirty.diario = true;
+  const currentTab = window.matchMedia('(max-width: 960px)').matches ? state.mobileTab : state.activeTab;
+  flushTabRender(currentTab);
+
   if (state.selectedMunicipio) {
     const m = state.snapshot?.municipalities?.find(x => normalize(x.municipio) === normalize(state.selectedMunicipio));
     if (m?.idMunicipio && !state.bairrosLayer) drillIntoMunicipioOnMap(m);
@@ -3132,6 +3215,8 @@ function bindEvents() {
   });
 
   setInterval(() => {
+    // Battery/4G friendly: skip DOM ticks & polling while tab is hidden / phone locked
+    if (document.hidden) return;
     const remain = Math.max(0, state.nextRefreshAt - Date.now());
     const m = Math.floor(remain / 60000);
     const s = Math.floor((remain % 60000) / 1000);
@@ -3143,8 +3228,7 @@ function bindEvents() {
       $('diary-live-timer').textContent = fmtDurationMs(Date.now() - Date.parse(active.started_at));
     }
 
-    // Battery/4G friendly: pause polling while screen is locked / tab hidden
-    if (remain === 0 && !document.hidden) {
+    if (remain === 0) {
       state.nextRefreshAt = Date.now() + POLL_MS;
       loadData(false);
     }
@@ -3181,8 +3265,13 @@ async function bootstrap() {
   } catch {}
 
   await detectMode();
-  await Promise.all([loadFavorites(), loadDiary()]);
-  await loadData(false);
+  // Parallel boot burst: Favorites, Diary, and Live Data + History + Analytics all fire together!
+  await Promise.all([loadFavorites(), loadDiary(), loadData(false)]);
+
+  // Warm Chart.js silently during idle time so opening Gráficos is instantaneous
+  if ('requestIdleCallback' in window) {
+    requestIdleCallback(() => ensureChartJs(), { timeout: 4000 });
+  }
 
   // URL deep-link support (?cidade=Maricá&bairro=Ponta Negra)
   const params = new URLSearchParams(location.search);

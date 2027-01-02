@@ -2,9 +2,8 @@ name: Coletar Dados Enel RJ (Nuvem 24/7)
 
 on:
   schedule:
-    # Alinhado logo após o ciclo de ~15 min da Enel RJ (:01, :15, :31, :45)
-    # e dentro do intervalo recomendado pelo GitHub Actions para evitar descarte na fila
-    - cron: '7,22,37,52 * * * *'
+    # Backup leve a cada 6h para o branch data (a coleta principal de 5 em 5 min roda 24/7 na Cloudflare)
+    - cron: '0 */6 * * *'
   workflow_dispatch:
 
 permissions:

@@ -453,19 +453,29 @@ async function fetchMunicipioOccPage(municipio, page = 1) {
 
 const WORKER_ORIGIN = 'https://enel-rj-monitor.ryanmarinho.workers.dev';
 
-async function purgeEdgeCache() {
+async function purgeEdgeCache(onlyHealth = false) {
   try {
-    const cache = caches.default;
+    const cache = typeof caches !== 'undefined' ? caches.default : null;
     if (!cache) return;
-    const urls = [
-      `${WORKER_ORIGIN}/api/health`,
-      `${WORKER_ORIGIN}/api/latest`,
-      `${WORKER_ORIGIN}/api/occurrences`,
-      `${WORKER_ORIGIN}/api/history?range=24h&spark=1`,
-      `${WORKER_ORIGIN}/api/analytics?days=7`
-    ];
+    const urls = onlyHealth
+      ? [`${WORKER_ORIGIN}/api/health`]
+      : [
+          `${WORKER_ORIGIN}/api/health`,
+          `${WORKER_ORIGIN}/api/latest`,
+          `${WORKER_ORIGIN}/api/occurrences`,
+          `${WORKER_ORIGIN}/api/history?range=24h&spark=1`,
+          `${WORKER_ORIGIN}/api/analytics?days=7`
+        ];
     await Promise.all(urls.map(u => cache.delete(new Request(u, { method: 'GET' })).catch(() => {})));
   } catch {}
+}
+
+function compactBuckets(b) {
+  const out = {};
+  for (const k in b) {
+    if (b[k] > 0) out[k] = b[k];
+  }
+  return out;
 }
 
 async function serveEdgeCached(request, ctx, sMaxAgeSec, browserMaxAgeSec, producer) {
@@ -548,31 +558,21 @@ async function collectAndPersist(env, reason = 'cron') {
 
   const curEnelUpdate = String(meta.lastUpdate || '');
 
-  // ULTRA-LEAN FAST PATH: Enel publishes every ~15 min. When bulletin is unchanged,
-  // skip 34 redundant fetches & 50 duplicate D1 inserts (2 rows_read instead of 26,000+!).
-  if (curEnelUpdate && healthMeta?.v61Ready && healthMeta.enelLastUpdate === curEnelUpdate) {
-    const latestRow = await env.DB.prepare("SELECT value FROM kv_store WHERE key = 'latest_snapshot'").first().catch(() => null);
-    if (latestRow?.value) {
-      const snap = JSON.parse(latestRow.value);
-      snap.meta.collectedAt = collectedAt;
-      const updatedMeta = { ...healthMeta, lastCheckedAt: collectedAt };
-      await env.DB.batch([
-        env.DB.prepare(
-          "INSERT INTO kv_store (key, value, updated_at) VALUES ('health_meta', ?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at"
-        ).bind(JSON.stringify(updatedMeta), collectedAt),
-        env.DB.prepare(
-          "INSERT INTO kv_store (key, value, updated_at) VALUES ('latest_snapshot', ?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at"
-        ).bind(JSON.stringify(snap), collectedAt)
-      ]);
-      await purgeEdgeCache();
-      console.log(JSON.stringify({
-        event: 'collect_unchanged_fast',
-        reason,
-        enelLastUpdate: curEnelUpdate,
-        durationMs: Date.now() - startedAt
-      }));
-      return { ok: true, unchanged: true, snapshot: snap };
-    }
+  // ULTRA-LEAN FAST PATH (v6.2): Enel publishes every ~15 min. When bulletin is unchanged,
+  // ONLY touch tiny 200B health_meta (1 row write, 0 snapshot rewrite, keep Edge Cache 100% HOT!).
+  if (curEnelUpdate && healthMeta?.v62Ready && healthMeta.enelLastUpdate === curEnelUpdate) {
+    const updatedMeta = { ...healthMeta, lastCheckedAt: collectedAt };
+    await env.DB.prepare(
+      "INSERT INTO kv_store (key, value, updated_at) VALUES ('health_meta', ?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at"
+    ).bind(JSON.stringify(updatedMeta), collectedAt).run();
+    await purgeEdgeCache(true);
+    console.log(JSON.stringify({
+      event: 'collect_unchanged_fast',
+      reason,
+      enelLastUpdate: curEnelUpdate,
+      durationMs: Date.now() - startedAt
+    }));
+    return { ok: true, unchanged: true, checkedAt: collectedAt, enelLastUpdate: curEnelUpdate };
   }
 
   // 2. New Enel bulletin detected (or initial v6.1 cache warm): fetch companion feeds in parallel
@@ -948,12 +948,26 @@ async function collectAndPersist(env, reason = 'cron') {
     causes: Array.from(causesMap.values()).sort((a, b) => b.afetados - a.afetados),
     statuses: Array.from(statusMap.values()).sort((a, b) => b.ocorrencias - a.ocorrencias),
     municipalities,
-    bairros: bairrosIndex,
-    regioesGeo: regioesRaw.map(r => ({
-      id: String(r.idRegiao || ''), m: String(r.idMunicipio || ''), b: String(r.nomeRegiao || '').trim(),
-      b1: Number(r.semLuz1h) || 0, b3: Number(r.semLuz3h) || 0, b6: Number(r.semLuz6h) || 0,
-      b12: Number(r.semLuz12h) || 0, b24: Number(r.semLuz24h) || 0, b48: Number(r.semLuz48h) || 0
-    }))
+    bairros: bairrosIndex.map(b => {
+      const entry = {
+        municipio: b.municipio,
+        bairro: b.bairro,
+        afetados: b.afetados,
+        ocorrencias: b.ocorrencias,
+        emergenciais: b.emergenciais,
+        buckets: compactBuckets(b.buckets)
+      };
+      if (b.programadas > 0) entry.programadas = b.programadas;
+      if (b.previsao) entry.previsao = b.previsao;
+      return entry;
+    }),
+    regioesGeo: regioesRaw
+      .map(r => {
+        const t = (Number(r.semLuz1h) || 0) + (Number(r.semLuz3h) || 0) + (Number(r.semLuz6h) || 0) +
+          (Number(r.semLuz12h) || 0) + (Number(r.semLuz24h) || 0) + (Number(r.semLuz48h) || 0);
+        return t > 0 ? { id: String(r.idRegiao || ''), m: String(r.idMunicipio || ''), t } : null;
+      })
+      .filter(Boolean)
   };
 
   const occPayload = {
@@ -1044,7 +1058,7 @@ async function collectAndPersist(env, reason = 'cron') {
     snapshotCount,
     lastPruneDay,
     lastRelAt,
-    v61Ready: true
+    v62Ready: true
   };
 
   await env.DB.batch([
@@ -1428,7 +1442,7 @@ export default {
             ok: true,
             service: 'enel-rj-monitor',
             mode: 'cloudflare-d1',
-            d1Optimization: 'v6.1-edge-cache',
+            d1Optimization: 'v6.2-lean-edge',
             cron: '*/5 * * * *',
             collectedAt: hm.lastCheckedAt || hm.collectedAt || null,
             enelLastUpdate: hm.enelLastUpdate || '',
@@ -1439,7 +1453,7 @@ export default {
       }
 
       if (pathname === '/api/latest' && request.method === 'GET') {
-        return serveEdgeCached(request, ctx, 60, 30, async () => {
+        return serveEdgeCached(request, ctx, 300, 30, async () => {
           const row = await env.DB.prepare("SELECT value, updated_at FROM kv_store WHERE key = 'latest_snapshot'").first();
           if (row?.value) {
             const etag = `W/"${row.updated_at}"`;
@@ -1459,7 +1473,7 @@ export default {
         const tipo = url.searchParams.get('tipo') || '';
         const q = url.searchParams.get('q') || '';
         if (!mun && !bairro && !tipo && !q) {
-          return serveEdgeCached(request, ctx, 60, 30, async () => {
+          return serveEdgeCached(request, ctx, 300, 30, async () => {
             const row = await env.DB.prepare("SELECT value, updated_at FROM kv_store WHERE key = 'occurrences_latest'").first();
             if (!row?.value) return jsonResponse({ total: 0, items: [] }, 200, 30);
             const etag = `W/"${row.updated_at}"`;
@@ -1488,7 +1502,7 @@ export default {
         const range = url.searchParams.get('range') || '24h';
         const municipio = url.searchParams.get('municipio') || '';
         const spark = url.searchParams.get('spark') === '1';
-        return serveEdgeCached(request, ctx, 120, 45, async () => {
+        return serveEdgeCached(request, ctx, 300, 45, async () => {
           if (range === '24h' && !municipio && spark) {
             const cached = await env.DB.prepare("SELECT value FROM kv_store WHERE key = 'history_24h_spark'").first();
             if (cached?.value) {
@@ -1506,7 +1520,7 @@ export default {
       if (pathname === '/api/analytics' && request.method === 'GET') {
         const days = url.searchParams.get('days') || '7';
         const municipio = url.searchParams.get('municipio') || '';
-        return serveEdgeCached(request, ctx, 240, 60, async () => {
+        return serveEdgeCached(request, ctx, 300, 60, async () => {
           if ((days === '7' || !days) && !municipio) {
             const cached = await env.DB.prepare("SELECT value FROM kv_store WHERE key = 'analytics_global_7d'").first();
             if (cached?.value) {
@@ -1527,9 +1541,8 @@ export default {
         const hm = hmRow?.value ? JSON.parse(hmRow.value) : null;
         const lastCheckIso = hm?.lastCheckedAt || hm?.collectedAt || null;
         const ageMs = lastCheckIso ? (Date.now() - Date.parse(lastCheckIso)) : Infinity;
-        if (ageMs < 45 * 1000 && hm?.v61Ready) {
-          const cached = await env.DB.prepare("SELECT value FROM kv_store WHERE key = 'latest_snapshot'").first();
-          return jsonResponse({ ok: true, throttled: true, ageSec: Math.round(ageMs / 1000), snapshot: cached ? JSON.parse(cached.value) : null });
+        if (ageMs < 45 * 1000 && hm?.v62Ready) {
+          return jsonResponse({ ok: true, throttled: true, ageSec: Math.round(ageMs / 1000), checkedAt: lastCheckIso, enelLastUpdate: hm?.enelLastUpdate || '' });
         }
         const res = await collectAndPersist(env, 'manual');
         return jsonResponse(res);
