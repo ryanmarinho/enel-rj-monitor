@@ -1,4 +1,4 @@
-const CACHE_SHELL = 'enel-rj-shell-v11';
+const CACHE_SHELL = 'enel-rj-shell-v12';
 const CACHE_GEO = 'enel-rj-geo-v1';
 const CACHE_DATA = 'enel-rj-data-v1';
 
