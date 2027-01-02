@@ -228,6 +228,7 @@
                 <span class="pct-pill" id="kpi-interrupted-pct">0%</span>
                 <span class="delta-pill" id="kpi-interrupted-delta" hidden></span>
               </div>
+              <div class="kpi-anomaly-wrap"><span class="anomaly-pill" id="kpi-anomaly-pill" hidden></span></div>
               <div class="kpi-sub" id="kpi-forecast-sub"></div>
             </div>
           </div>
@@ -318,6 +319,7 @@
             <span class="hint-micro" id="pulse-since">vs coleta anterior</span>
           </div>
           <div id="pulse-velocity" class="pulse-velocity" hidden></div>
+          <div id="pulse-occ-diff" class="pulse-occ-diff" hidden></div>
           <div id="pulse-body" class="pulse-body"></div>
         </section>
 
@@ -398,6 +400,9 @@
               </div>
               <button id="btn-export-cities" class="btn-outline">Exportar 66 Municípios (CSV)</button>
             </div>
+
+            <!-- NEW v6.0: ONS Real-Time National & SE/CO Grid Telemetry -->
+            <div id="ons-grid-card" class="card ons-card" hidden></div>
 
             <!-- INMET Alerts Full Cards -->
             <div id="inmet-cards-section" class="inmet-cards-wrap"></div>
@@ -489,6 +494,7 @@
             <!-- Quick Filter Pills -->
             <div class="quick-filter-pills" id="occ-quick-pills">
               <button class="qpill is-active" data-qfilter="all">Todas</button>
+              <button class="qpill" data-qfilter="new">🆕 Novas / Pioraram</button>
               <button class="qpill" data-qfilter="crit6h">⚠️ Críticas (≥6h)</button>
               <button class="qpill" data-qfilter="crit24h">🔴 +24h</button>
               <button class="qpill" data-qfilter="overdue">⏰ Previsão atrasada</button>
@@ -585,6 +591,38 @@
                 <canvas id="chart-timeline"></canvas>
               </div>
               <p class="chart-note" id="chart-timeline-note"></p>
+            </div>
+
+            <!-- NEW v6.0: D1 Hourly Risk Profile (00h–23h BRT) -->
+            <div class="card chart-card" id="hourly-profile-card" hidden>
+              <div class="card-header-row" style="flex-wrap:wrap;gap:8px">
+                <div>
+                  <h3 class="section-title">🕒 Perfil por Hora do Dia (00h–23h Brasília) <span id="hourly-scope-label" class="muted"></span></h3>
+                  <p class="chart-note" style="margin-top:2px">Média histórica de clientes sem luz por horário — identifica automaticamente os horários de maior risco.</p>
+                </div>
+                <div class="hourly-meta-pills" id="hourly-meta-pills"></div>
+              </div>
+              <div class="chart-wrap chart-wrap-sm">
+                <canvas id="chart-hourly-profile"></canvas>
+              </div>
+            </div>
+
+            <!-- NEW v6.0: Reliability Ranking & Official Bulletin Feed -->
+            <div class="charts-two-col" id="analytics-bottom-grid" hidden>
+              <div class="card chart-card">
+                <div class="card-header-row">
+                  <h3 class="section-title">📊 Reincidência &amp; Estabilidade (Últimos 7 dias)</h3>
+                  <span class="hint-micro">Clique para abrir a cidade</span>
+                </div>
+                <div id="reliability-list" class="rel-list"></div>
+              </div>
+              <div class="card chart-card">
+                <div class="card-header-row">
+                  <h3 class="section-title">📡 Linha do Tempo de Boletins Oficiais Enel</h3>
+                  <span class="hint-micro">Variação entre boletins</span>
+                </div>
+                <div id="bulletin-feed-list" class="bulletin-list"></div>
+              </div>
             </div>
 
             <div class="charts-two-col">

@@ -1,15 +1,16 @@
 # Monitor Enel RJ — Painel de Energia em Tempo Real
 
-Painel interativo e **PWA (Progressive Web App)** para monitoramento em tempo real de faltas de energia na área de concessão da **Enel Distribuição Rio (66 municípios + 1.013 bairros)**, com coleta automática **24/7 a cada 5 minutos na Cloudflare (Workers + D1)**, alertas meteorológicos **INMET**, clima **Open-Meteo**, radar de chuva **RainViewer**, histórico persistente e diário pessoal de quedas sincronizado entre PC e Android.
+Painel interativo e **PWA (Progressive Web App)** para monitoramento em tempo real de faltas de energia na área de concessão da **Enel Distribuição Rio (66 municípios + 1.013 bairros)**, com coleta automática **24/7 a cada 5 minutos na Cloudflare (Workers + D1)**, telemetria em tempo real do **ONS (Carga SE/CO, SIN Brasil e Usina Nuclear de Angra)**, alertas meteorológicos **INMET**, previsão climática **Open-Meteo 12h (Sensação Térmica + CAPE/Raios)**, radar de chuva **RainViewer**, inteligência histórica D1 e diário pessoal de quedas sincronizado entre PC e Android.
 
 ## Funcionalidades
 
-- **Coleta 24/7 na Cloudflare Edge (`*/5 * * * *`)**: dados oficiais da Enel RJ, alertas ativos do INMET e clima das 7 regiões do RJ persistidos no banco **Cloudflare D1**, sem depender de PC ligado.
-- **Inteligência Operacional**: *Health Score* da rede (`0–100`), **Pulso da Rede** (velocidade de restabelecimento em clientes/hora, cidades piorando e melhorando), faixas de duração (`<1h` até `>48h`), SLA de previsão e pipeline de atendimento.
-- **Mapa Interativo (Leaflet + GeoJSON oficial)**: visualização coroplética por município e detalhamento por **bairro**, marcadores de focos críticos, radar de chuva animado (RainViewer) e localização por GPS.
-- **Meus Locais Monitorados (Favoritos) + Sparklines 24h**: marcação da sua residência (★ Casa), alertas no navegador e compartilhamento rápido via WhatsApp — sincronizados entre PC e Android via Cloudflare D1.
-- **Histórico & Comparador de Cidades**: gráficos de `6h`, `24h`, `48h`, `7d` e `30d` com sobreposição cidade × cidade.
-- **Diário de Quedas & Direitos ANEEL (REN 1000/2021)**: cronômetro 1-toque, vínculo automático com o número da ocorrência Enel, assistente de compensação/prazos ANEEL, atalhos de emergência e exportação CSV.
+- **Coleta 24/7 na Cloudflare Edge (`*/5 * * * *`) + ETag 304**: dados oficiais da Enel RJ, balanço energético do **ONS**, alertas ativos do **INMET** e clima das 7 regiões do RJ persistidos no banco **Cloudflare D1** (90 dias de retenção), sem depender de PC ligado.
+- **Inteligência Operacional & Pulso da Rede**: *Health Score* (`0–100`), anomalia em tempo real (*agora vs média histórica da mesma hora*), velocidade de restabelecimento + **ETA estimado de normalização**, comparativo boletim-a-boletim com tags **`🆕 NOVA`** / **`📈 +N`** e pipeline de equipes em campo.
+- **ONS + Clima & Risco Elétrico 12h**: carga instantânea Sudeste/CO e SIN (MW), mix de geração (Hidráulica, Itaipu, Térmica, Nuclear Angra 1 & 2, Eólica/Solar), sensação térmica, índice **CAPE (risco de tempestade/raios)** e grade horária de risco das próximas 12h por macrorregião.
+- **Inteligência Histórica D1 (`/api/analytics`)**: perfil de quedas por **hora do dia (00h–23h Brasília)** para o RJ ou cidade selecionada, **Ranking de Reincidência & Estabilidade (7 dias)** e **Linha do Tempo de Boletins Oficiais Enel**.
+- **Mapa Interativo (Leaflet + GeoJSON oficial)**: visualização coroplética por município e detalhamento por **bairro**, focos críticos, radar de chuva animado (RainViewer) e GPS.
+- **Meus Locais Monitorados (Favoritos) + Sparklines 24h reais**: marcação da residência (🏠 Minha Casa), alertas no navegador e compartilhamento rápido via WhatsApp — sincronizados entre PC e Android via Cloudflare D1.
+- **Diário de Quedas & Direitos ANEEL (REN 1000/2021)**: cronômetro 1-toque, vínculo automático com o número da ocorrência Enel, cálculo de DIC/FIC/DMIC, texto pronto de reclamação ANEEL e exportação CSV.
 
 ## Estrutura do repositório
 
@@ -20,7 +21,7 @@ enel-rj-monitor/
 │       ├── collect-enel.yml            # Coleta de backup agendada via GitHub Actions (branch data)
 │       └── deploy-pages.yml            # Publicação automática do PWA no GitHub Pages
 ├── cloudflare-worker/
-│   ├── worker.mjs                      # Worker 24/7: Cron 5 min, scraper Enel/INMET/Clima e API D1
+│   ├── worker.mjs                      # Worker 24/7: Cron 5 min, Enel/ONS/INMET/CAPE 12h, ETag 304 e API D1 (/api/analytics)
 │   └── wrangler.jsonc                  # Configuração do Worker, Cron Trigger, D1 e observabilidade
 ├── public/
 │   ├── data/

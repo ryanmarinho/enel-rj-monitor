@@ -6,6 +6,7 @@
 const ENEL_SERVLET = 'https://www.enel.com.br/bin/enel/servlet/ocorrencias';
 const ENEL_MAP_PAGE = 'https://www.enel.com.br/pt/Informativos/mapa-falta-de-luz.html';
 const INMET_ALERTS_URL = 'https://apiprevmet3.inmet.gov.br/avisos/ativos';
+const ONS_BALANCO_URL = 'https://integra.ons.org.br/api/energiaagora/GetBalancoEnergetico/null';
 
 const HEADERS_JSON = {
   'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
@@ -24,7 +25,8 @@ const HEADERS_HTML = {
 const CORS_HEADERS = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Methods': 'GET, POST, PATCH, DELETE, OPTIONS',
-  'Access-Control-Allow-Headers': 'Content-Type'
+  'Access-Control-Allow-Headers': 'Content-Type, If-None-Match',
+  'Access-Control-Expose-Headers': 'ETag'
 };
 
 // Static 65 Enel RJ municipality IBGE + centroid lookup
@@ -162,11 +164,11 @@ function wmoWeatherLabel(code) {
   return 'Instável';
 }
 
-function computeWeatherRisk(rainMm, gustKmh, code, maxRainProb6h, maxGust6h, hasInmetAlert) {
+function computeWeatherRisk(rainMm, gustKmh, code, maxRainProb6h, maxGust6h, hasInmetAlert, maxCape12h = 0, apparentTempC = 0) {
   const c = Number(code) || 0;
-  if (c >= 95 || rainMm >= 10 || gustKmh >= 60 || maxGust6h >= 65) return 'critico';
-  if (hasInmetAlert || rainMm >= 3 || gustKmh >= 40 || maxGust6h >= 48 || (maxRainProb6h >= 75 && c >= 61)) return 'alto';
-  if (rainMm > 0.2 || gustKmh >= 28 || maxRainProb6h >= 55) return 'moderado';
+  if (c >= 95 || rainMm >= 10 || gustKmh >= 60 || maxGust6h >= 65 || maxCape12h >= 2500) return 'critico';
+  if (hasInmetAlert || rainMm >= 3 || gustKmh >= 40 || maxGust6h >= 48 || maxCape12h >= 1500 || apparentTempC >= 40 || (maxRainProb6h >= 75 && c >= 61)) return 'alto';
+  if (rainMm > 0.2 || gustKmh >= 28 || maxRainProb6h >= 55 || maxCape12h >= 800 || apparentTempC >= 36) return 'moderado';
   return 'baixo';
 }
 
@@ -284,13 +286,63 @@ async function getOrFetchInmet(env) {
   return result;
 }
 
+async function getOrFetchOns(env) {
+  try {
+    const cached = await env.DB.prepare("SELECT value, updated_at FROM kv_store WHERE key = 'ons_cache'").first();
+    if (cached && (Date.now() - Date.parse(cached.updated_at)) < 10 * 60 * 1000) {
+      return JSON.parse(cached.value);
+    }
+  } catch {}
+
+  const raw = await fetchJsonSafe(ONS_BALANCO_URL, { Accept: 'application/json', 'User-Agent': HEADERS_JSON['User-Agent'] }, 7000);
+  if (!raw?.sudesteECentroOeste) return null;
+
+  const se = raw.sudesteECentroOeste;
+  const g = se.geracao || {};
+  const sinCarga = (Number(se.cargaVerificada) || 0) +
+    (Number(raw.sul?.cargaVerificada) || 0) +
+    (Number(raw.nordeste?.cargaVerificada) || 0) +
+    (Number(raw.norte?.cargaVerificada) || 0);
+  const sinGer = (Number(g.total) || 0) +
+    (Number(raw.sul?.geracao?.total) || 0) +
+    (Number(raw.nordeste?.geracao?.total) || 0) +
+    (Number(raw.norte?.geracao?.total) || 0);
+
+  const result = {
+    data: String(raw.Data || ''),
+    fetchedAt: new Date().toISOString(),
+    seco: {
+      cargaMW: Math.round(Number(se.cargaVerificada) || 0),
+      geracaoMW: Math.round(Number(g.total) || 0),
+      hidraulicaMW: Math.round(Number(g.hidraulica) || 0),
+      itaipuMW: Math.round((Number(g.itaipu50HzBrasil) || 0) + (Number(g.itaipu60Hz) || 0)),
+      termicaMW: Math.round(Number(g.termica) || 0),
+      nuclearMW: Math.round(Number(g.nuclear) || 0),
+      eolicaMW: Math.round(Number(g.eolica) || 0),
+      solarMW: Math.round((Number(g.solar) || 0) + (Number(g.mmgd) || 0)),
+      importacaoMW: Math.round(Number(se.importacao) || 0),
+      exportacaoMW: Math.round(Number(se.exportacao) || 0)
+    },
+    sin: {
+      cargaTotalMW: Math.round(sinCarga),
+      geracaoTotalMW: Math.round(sinGer)
+    }
+  };
+  try {
+    await env.DB.prepare(
+      "INSERT INTO kv_store (key, value, updated_at) VALUES ('ons_cache', ?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at"
+    ).bind(JSON.stringify(result), result.fetchedAt).run();
+  } catch {}
+  return result;
+}
+
 async function fetchRegionalWeather() {
   const lats = RJ_REGIONS.map(r => r.lat).join(',');
   const lons = RJ_REGIONS.map(r => r.lon).join(',');
   const url =
     `https://api.open-meteo.com/v1/forecast?latitude=${lats}&longitude=${lons}` +
-    `&current=temperature_2m,relative_humidity_2m,precipitation,rain,weather_code,wind_speed_10m,wind_gusts_10m` +
-    `&hourly=precipitation_probability,precipitation,wind_gusts_10m&forecast_days=1&timezone=America/Sao_Paulo`;
+    `&current=temperature_2m,apparent_temperature,relative_humidity_2m,precipitation,rain,weather_code,wind_speed_10m,wind_gusts_10m` +
+    `&hourly=temperature_2m,precipitation_probability,precipitation,wind_gusts_10m,cape,weather_code&forecast_days=2&timezone=America/Sao_Paulo`;
   const raw = await fetchJsonSafe(url, { Accept: 'application/json' }, 8000);
   const byRegion = new Map();
   if (!raw) return byRegion;
@@ -302,20 +354,53 @@ async function fetchRegionalWeather() {
     if (!reg || !loc?.current) return;
     const cur = loc.current;
     const times = loc.hourly?.time || [];
+    const temps = loc.hourly?.temperature_2m || [];
     const probs = loc.hourly?.precipitation_probability || [];
     const gusts = loc.hourly?.wind_gusts_10m || [];
     const precs = loc.hourly?.precipitation || [];
+    const capes = loc.hourly?.cape || [];
+    const codes = loc.hourly?.weather_code || [];
     let sIdx = times.findIndex(t => t >= nowHour);
     if (sIdx < 0) sIdx = 0;
-    const eIdx = Math.min(times.length, sIdx + 6);
+    const eIdx6 = Math.min(times.length, sIdx + 6);
+    const eIdx12 = Math.min(times.length, sIdx + 12);
     let maxProb = 0, maxGust = Number(cur.wind_gusts_10m) || 0, sumRain = 0;
-    for (let i = sIdx; i < eIdx; i++) {
-      maxProb = Math.max(maxProb, Number(probs[i]) || 0);
-      maxGust = Math.max(maxGust, Number(gusts[i]) || 0);
-      sumRain += Number(precs[i]) || 0;
+    let maxCape12h = 0, maxGust12h = maxGust, maxRainProb12h = 0;
+    let peakRiskScore = -1, peakRiskHour = '';
+    const hourly12 = [];
+
+    for (let i = sIdx; i < eIdx12; i++) {
+      const p = Math.round(Number(probs[i]) || 0);
+      const g = Math.round(Number(gusts[i]) || 0);
+      const pr = Number(precs[i]) || 0;
+      const cp = Math.round(Number(capes[i]) || 0);
+      const wc = Number(codes[i]) || 0;
+      const hr = String(times[i] || '').slice(11, 13) + 'h';
+      if (i < eIdx6) {
+        maxProb = Math.max(maxProb, p);
+        maxGust = Math.max(maxGust, g);
+        sumRain += pr;
+      }
+      maxRainProb12h = Math.max(maxRainProb12h, p);
+      maxGust12h = Math.max(maxGust12h, g);
+      maxCape12h = Math.max(maxCape12h, cp);
+      const riskScore = (wc >= 95 ? 80 : 0) + p * 0.5 + g * 1.1 + cp * 0.03 + pr * 6;
+      if (riskScore > peakRiskScore) {
+        peakRiskScore = riskScore;
+        peakRiskHour = hr;
+      }
+      hourly12.push({
+        h: hr,
+        t: Number((Number(temps[i]) || 0).toFixed(0)),
+        p,
+        g,
+        c: cp,
+        w: wc
+      });
     }
     byRegion.set(reg.id, {
       tempC: Number((Number(cur.temperature_2m) || 0).toFixed(1)),
+      apparentTempC: Number((Number(cur.apparent_temperature ?? cur.temperature_2m) || 0).toFixed(1)),
       humidity: Math.round(Number(cur.relative_humidity_2m) || 0),
       rainMm: Number((Number(cur.precipitation) || Number(cur.rain) || 0).toFixed(1)),
       windKmh: Math.round(Number(cur.wind_speed_10m) || 0),
@@ -325,6 +410,11 @@ async function fetchRegionalWeather() {
       maxRainProb6h: Math.round(maxProb),
       maxGust6h: Math.round(maxGust),
       sumRain6h: Number(sumRain.toFixed(1)),
+      maxCape12h,
+      maxGust12h,
+      maxRainProb12h,
+      peakRiskHour,
+      hourly12,
       updatedAt: cur.time || ''
     });
   });
@@ -365,12 +455,14 @@ async function collectAndPersist(env, reason = 'cron') {
   const startedAt = Date.now();
   const collectedAt = new Date().toISOString();
 
-  // 1. Base parallel fetches (3-4 external subrequests)
-  const [summaryRes, mapPageData, inmet, weatherByRegion] = await Promise.all([
+  // 1. Base parallel fetches (4-5 external subrequests, well under Free Plan 50 limit)
+  const [summaryRes, mapPageData, inmet, weatherByRegion, onsGrid, prevOccRow] = await Promise.all([
     fetchJsonDetailed(`${ENEL_SERVLET}?site=pt`, HEADERS_JSON, 12000),
     fetchMapPageData(),
     getOrFetchInmet(env),
-    fetchRegionalWeather()
+    fetchRegionalWeather(),
+    getOrFetchOns(env),
+    env.DB.prepare("SELECT value FROM kv_store WHERE key = 'occurrences_latest'").first().catch(() => null)
   ]);
 
   const summaryPayload = summaryRes.ok ? summaryRes.data : null;
@@ -637,7 +729,7 @@ async function collectAndPersist(env, reason = 'cron') {
   const regions = Array.from(regionAggMap.values()).map(r => {
     const w = weatherByRegion.get(r.id) || null;
     const pct = r.clientesTotais > 0 ? Number(((r.clientesSemLuz / r.clientesTotais) * 100).toFixed(2)) : 0;
-    const risk = w ? computeWeatherRisk(w.rainMm, w.gustKmh, w.weatherCode, w.maxRainProb6h, w.maxGust6h, hasRjInmet) : 'baixo';
+    const risk = w ? computeWeatherRisk(w.rainMm, w.gustKmh, w.weatherCode, w.maxRainProb6h, w.maxGust6h, hasRjInmet, w.maxCape12h, w.apparentTempC) : 'baixo';
     return {
       ...r, pctInterrompidos: pct,
       clientesPorEquipe: r.equipesAtivas > 0 ? Math.round(r.clientesSemLuz / r.equipesAtivas) : r.clientesSemLuz,
@@ -656,14 +748,53 @@ async function collectAndPersist(env, reason = 'cron') {
     hasInmetAlert: hasRjInmet
   });
 
-  // Compute live trends vs previous snapshot in D1
-  const trends = await computeD1Trends(env, collectedAt, totalClientesSemLuz, totalOcorrencias, municipalities);
+  // Occurrence-level live diff (NOVO / PIOROU tags + new vs resolved counts across Enel bulletins)
+  const curEnelUpdate = String(meta.lastUpdate || '');
+  let newOccCount = 0;
+  let resolvedOccCount = 0;
+  try {
+    if (prevOccRow?.value) {
+      const prevOcc = JSON.parse(prevOccRow.value);
+      const prevItems = Array.isArray(prevOcc?.items) ? prevOcc.items : [];
+      if (prevOcc?.enelLastUpdate && prevOcc.enelLastUpdate === curEnelUpdate) {
+        // Same Enel bulletin: preserve previous nw/up flags & counts
+        const prevFlags = new Map(prevItems.map(i => [i.n, i]));
+        for (const item of allOccurrences) {
+          const pf = prevFlags.get(item.n);
+          if (pf?.nw) { item.nw = 1; newOccCount++; }
+          if (pf?.up) item.up = pf.up;
+        }
+        resolvedOccCount = Number(prevOcc.resolvedOccCount) || 0;
+      } else if (prevItems.length > 0) {
+        const prevMap = new Map(prevItems.map(i => [i.n, i.a]));
+        const curIds = new Set();
+        for (const item of allOccurrences) {
+          curIds.add(item.n);
+          if (!prevMap.has(item.n)) {
+            item.nw = 1;
+            newOccCount++;
+          } else {
+            const deltaA = item.a - (prevMap.get(item.n) || 0);
+            if (deltaA >= 5) item.up = deltaA;
+          }
+        }
+        for (const id of prevMap.keys()) {
+          if (!curIds.has(id)) resolvedOccCount++;
+        }
+      }
+    }
+  } catch {}
+
+  // Compute live trends vs previous DISTINCT Enel bulletin in D1
+  const trends = await computeD1Trends(env, collectedAt, curEnelUpdate, totalClientesSemLuz, totalOcorrencias, municipalities);
+  trends.newOccCount = newOccCount;
+  trends.resolvedOccCount = resolvedOccCount;
 
   const snapshot = {
     meta: {
-      source: 'Enel RJ + INMET + Open-Meteo (Cloudflare Edge 24/7)',
+      source: 'Enel RJ + ONS + INMET + Open-Meteo (Cloudflare Edge 24/7)',
       collectedAt,
-      enelLastUpdate: String(meta.lastUpdate || ''),
+      enelLastUpdate: curEnelUpdate,
       enelMapUpdate: String(mapPageData?.Operacao?.DataDaAtualizacao || ''),
       estagioOperacao: Number(meta.estagioOperacao ?? mapPageData?.Operacao?.EstagioOperacao ?? 0),
       totalMunicipios: municipalities.length,
@@ -701,6 +832,7 @@ async function collectAndPersist(env, reason = 'cron') {
       buckets: globalBuckets
     },
     trends,
+    onsGrid,
     weatherAlerts: inmet,
     highlights: { biggestOutages, longestOutages },
     regions,
@@ -718,6 +850,8 @@ async function collectAndPersist(env, reason = 'cron') {
   const occPayload = {
     collectedAt,
     enelLastUpdate: snapshot.meta.enelLastUpdate,
+    newOccCount,
+    resolvedOccCount,
     total: allOccurrences.length,
     items: allOccurrences
   };
@@ -776,12 +910,22 @@ async function collectAndPersist(env, reason = 'cron') {
   return { ok: true, snapshot };
 }
 
-async function computeD1Trends(env, collectedAt, curClients, curOcc, municipalities) {
+async function computeD1Trends(env, collectedAt, curEnelUpdate, curClients, curOcc, municipalities) {
+  const empty = {
+    prevPointAt: null, prevEnelUpdate: '', deltaClientsPrev: 0, deltaOccPrev: 0,
+    deltaClients1h: null, deltaOcc1h: null, velocityPerHour: null, etaHours: null,
+    newOccCount: 0, resolvedOccCount: 0, munDeltaPrev: {}, worsening: [], improving: []
+  };
   try {
-    const prev = await env.DB.prepare('SELECT id, collected_at, clientes_interrompidos, total_ocorrencias FROM snapshots ORDER BY id DESC LIMIT 1').first();
+    // Compare against the most recent snapshot from a PREVIOUS distinct Enel bulletin so Pulso da Rede never goes blank!
+    let prev = curEnelUpdate
+      ? await env.DB.prepare('SELECT id, collected_at, enel_last_update, clientes_interrompidos, total_ocorrencias FROM snapshots WHERE enel_last_update != ? ORDER BY id DESC LIMIT 1').bind(curEnelUpdate).first()
+      : null;
     if (!prev) {
-      return { prevPointAt: null, deltaClientsPrev: 0, deltaOccPrev: 0, deltaClients1h: null, deltaOcc1h: null, velocityPerHour: null, munDeltaPrev: {}, worsening: [], improving: [] };
+      prev = await env.DB.prepare('SELECT id, collected_at, enel_last_update, clientes_interrompidos, total_ocorrencias FROM snapshots ORDER BY id DESC LIMIT 1').first();
     }
+    if (!prev) return empty;
+
     const cutoff1h = new Date(Date.parse(collectedAt) - 55 * 60 * 1000).toISOString();
     const [ref1h, prevMunsRes] = await Promise.all([
       env.DB.prepare('SELECT collected_at, clientes_interrompidos, total_ocorrencias FROM snapshots WHERE collected_at <= ? ORDER BY collected_at DESC LIMIT 1').bind(cutoff1h).first(),
@@ -812,19 +956,29 @@ async function computeD1Trends(env, collectedAt, curClients, curOcc, municipalit
       if (dtH >= 0.08) velocityPerHour = Math.round((curClients - (prev.clientes_interrompidos || 0)) / dtH);
     }
 
+    // Smart ETA to reach normal baseline (~1,500 clients across 3.1M) when actively recovering
+    let etaHours = null;
+    if (velocityPerHour !== null && velocityPerHour <= -150 && curClients > 1500) {
+      etaHours = Number(Math.min(48, Math.max(0.2, (curClients - 1500) / Math.abs(velocityPerHour))).toFixed(1));
+    }
+
     return {
       prevPointAt: prev.collected_at,
+      prevEnelUpdate: prev.enel_last_update || '',
       deltaClientsPrev: curClients - (prev.clientes_interrompidos || 0),
       deltaOccPrev: curOcc - (prev.total_ocorrencias || 0),
       deltaClients1h: ref1h ? curClients - (ref1h.clientes_interrompidos || 0) : null,
       deltaOcc1h: ref1h ? curOcc - (ref1h.total_ocorrencias || 0) : null,
       velocityPerHour,
+      etaHours,
+      newOccCount: 0,
+      resolvedOccCount: 0,
       munDeltaPrev,
       worsening: worsening.slice(0, 6),
       improving: improving.slice(0, 6)
     };
   } catch {
-    return { prevPointAt: null, deltaClientsPrev: 0, deltaOccPrev: 0, deltaClients1h: null, deltaOcc1h: null, velocityPerHour: null, munDeltaPrev: {}, worsening: [], improving: [] };
+    return empty;
   }
 }
 
@@ -879,13 +1033,19 @@ async function queryD1History(env, range, municipio, includeSparkMap = false) {
   `).bind(since).all();
   const points = res.results || [];
 
-  // Optional per-city map on the last 24 snapshots for Favorites sparklines
+  // Sample up to 24 evenly-spaced snapshots across the FULL time window for true 24h Favorites sparklines
   if (includeSparkMap && points.length > 0) {
-    const recentIds = points.slice(-24).map(p => p.id);
-    const minId = Math.min(...recentIds);
+    const sampleCount = Math.min(24, points.length);
+    const sampledIds = [];
+    for (let i = 0; i < sampleCount; i++) {
+      const idx = sampleCount === 1 ? points.length - 1 : Math.round((i * (points.length - 1)) / (sampleCount - 1));
+      const id = points[idx].id;
+      if (!sampledIds.includes(id)) sampledIds.push(id);
+    }
+    const ph = sampledIds.map(() => '?').join(',');
     const mRes = await env.DB.prepare(
-      'SELECT snapshot_id, municipio, clientes_sem_luz FROM municipality_history WHERE snapshot_id >= ?'
-    ).bind(minId).all();
+      `SELECT snapshot_id, municipio, clientes_sem_luz FROM municipality_history WHERE snapshot_id IN (${ph})`
+    ).bind(...sampledIds).all();
     const bySnap = new Map();
     for (const r of mRes.results || []) {
       if (!bySnap.has(r.snapshot_id)) bySnap.set(r.snapshot_id, {});
@@ -900,6 +1060,147 @@ async function queryD1History(env, range, municipio, includeSparkMap = false) {
   }
 
   return { range, municipio: null, resolution: '5min', points };
+}
+
+async function queryD1Analytics(env, days = 7, municipio = '') {
+  const safeDays = Math.max(1, Math.min(90, Number(days) || 7));
+  const since = new Date(Date.now() - safeDays * 86400e3).toISOString();
+  const munNorm = municipio ? normalizeName(municipio) : '';
+
+  const [hourlyRes, reliabilityRes, bulletinsRes, metaRes, latestSnap] = await Promise.all([
+    munNorm
+      ? env.DB.prepare(`
+          SELECT CAST(strftime('%H', datetime(collected_at, '-3 hours')) AS INTEGER) AS hr,
+                 ROUND(AVG(clientes_sem_luz)) AS avg_ci,
+                 MAX(clientes_sem_luz) AS max_ci,
+                 COUNT(*) AS samples
+          FROM municipality_history
+          WHERE municipio_norm = ? AND collected_at >= ?
+          GROUP BY hr ORDER BY hr ASC
+        `).bind(munNorm, since).all()
+      : env.DB.prepare(`
+          SELECT CAST(strftime('%H', datetime(collected_at, '-3 hours')) AS INTEGER) AS hr,
+                 ROUND(AVG(clientes_interrompidos)) AS avg_ci,
+                 MAX(clientes_interrompidos) AS max_ci,
+                 COUNT(*) AS samples
+          FROM snapshots
+          WHERE collected_at >= ?
+          GROUP BY hr ORDER BY hr ASC
+        `).bind(since).all(),
+    env.DB.prepare(`
+      SELECT municipio,
+             ROUND(AVG(clientes_sem_luz)) AS avg_ci,
+             MAX(clientes_sem_luz) AS peak_ci,
+             SUM(CASE WHEN clientes_sem_luz >= 100 THEN 1 ELSE 0 END) AS crit_samples,
+             COUNT(*) AS samples
+      FROM municipality_history
+      WHERE collected_at >= ?
+      GROUP BY municipio
+      ORDER BY avg_ci DESC, peak_ci DESC
+      LIMIT 12
+    `).bind(since).all(),
+    env.DB.prepare(`
+      SELECT enel_last_update AS u,
+             MIN(collected_at) AS t,
+             MAX(clientes_interrompidos) AS ci,
+             MAX(total_ocorrencias) AS oc,
+             MAX(equipes) AS eq
+      FROM snapshots
+      WHERE enel_last_update != ''
+      GROUP BY enel_last_update
+      ORDER BY t DESC
+      LIMIT 14
+    `).all(),
+    env.DB.prepare(`
+      SELECT COUNT(*) AS cnt, MIN(collected_at) AS first_at, MAX(collected_at) AS last_at
+      FROM snapshots WHERE collected_at >= ?
+    `).bind(since).first(),
+    munNorm
+      ? env.DB.prepare('SELECT clientes_sem_luz AS cur FROM municipality_history WHERE municipio_norm = ? ORDER BY id DESC LIMIT 1').bind(munNorm).first()
+      : env.DB.prepare('SELECT clientes_interrompidos AS cur FROM snapshots ORDER BY id DESC LIMIT 1').first()
+  ]);
+
+  const byHr = new Map((hourlyRes?.results || []).map(r => [Number(r.hr), r]));
+  const hourlyProfile = [];
+  let worstHour = null;
+  let bestHour = null;
+  for (let h = 0; h < 24; h++) {
+    const row = byHr.get(h);
+    const entry = {
+      hour: h,
+      label: `${String(h).padStart(2, '0')}h`,
+      avgClients: Number(row?.avg_ci || 0),
+      maxClients: Number(row?.max_ci || 0),
+      samples: Number(row?.samples || 0)
+    };
+    hourlyProfile.push(entry);
+    if (entry.samples > 0) {
+      if (!worstHour || entry.avgClients > worstHour.avgClients) worstHour = entry;
+      if (!bestHour || entry.avgClients < bestHour.avgClients) bestHour = entry;
+    }
+  }
+
+  const nowBrtHour = new Date(Date.now() - 3 * 3600e3).getUTCHours();
+  const curHrSlot = hourlyProfile[nowBrtHour];
+  const curVal = Number(latestSnap?.cur || 0);
+  let anomaly = null;
+  if (curHrSlot && curHrSlot.samples >= 2 && curHrSlot.avgClients > 0) {
+    const pct = Math.round(((curVal - curHrSlot.avgClients) / curHrSlot.avgClients) * 100);
+    const ratio = Number((curVal / curHrSlot.avgClients).toFixed(2));
+    const level = ratio >= 1.5 ? 'critico' : ratio >= 1.18 ? 'acima' : ratio <= 0.82 ? 'abaixo' : 'normal';
+    anomaly = { hourLabel: curHrSlot.label, current: curVal, hourAvg: curHrSlot.avgClients, vsNormalPct: pct, ratio, level };
+  }
+
+  const totalSnapCount = Math.max(1, Number(metaRes?.cnt || 1));
+  const cityReliability = (reliabilityRes?.results || []).map(r => {
+    const hoursCrit = Number(((Number(r.crit_samples || 0) * 5) / 60).toFixed(1));
+    const reliabilityPct = Number((100 - Math.min(100, (Number(r.crit_samples || 0) / totalSnapCount) * 100)).toFixed(1));
+    return {
+      municipio: r.municipio,
+      avgClients: Number(r.avg_ci || 0),
+      peakClients: Number(r.peak_ci || 0),
+      hoursCrit100: hoursCrit,
+      reliabilityPct,
+      samples: Number(r.samples || 0)
+    };
+  });
+
+  const rawBulletins = (bulletinsRes?.results || []).slice().reverse();
+  const bulletinFeed = [];
+  for (let i = 0; i < rawBulletins.length; i++) {
+    const b = rawBulletins[i];
+    const prev = i > 0 ? rawBulletins[i - 1] : null;
+    bulletinFeed.push({
+      enelLastUpdate: b.u,
+      collectedAt: b.t,
+      clients: Number(b.ci || 0),
+      occ: Number(b.oc || 0),
+      crews: Number(b.eq || 0),
+      deltaClients: prev ? Number(b.ci || 0) - Number(prev.ci || 0) : 0
+    });
+  }
+  bulletinFeed.reverse();
+
+  const spanHours = metaRes?.first_at && metaRes?.last_at
+    ? Number(((Date.parse(metaRes.last_at) - Date.parse(metaRes.first_at)) / 3600e3).toFixed(1))
+    : 0;
+
+  return {
+    days: safeDays,
+    municipio: municipio || null,
+    stats: {
+      totalSnapshots: Number(metaRes?.cnt || 0),
+      spanHours,
+      firstAt: metaRes?.first_at || null,
+      lastAt: metaRes?.last_at || null
+    },
+    hourlyProfile,
+    worstHour,
+    bestHour,
+    anomaly,
+    cityReliability,
+    bulletinFeed: bulletinFeed.slice(0, 12)
+  };
 }
 
 export default {
@@ -940,11 +1241,15 @@ export default {
       }
 
       if (pathname === '/api/latest' && request.method === 'GET') {
-        const row = await env.DB.prepare("SELECT value FROM kv_store WHERE key = 'latest_snapshot'").first();
+        const row = await env.DB.prepare("SELECT value, updated_at FROM kv_store WHERE key = 'latest_snapshot'").first();
         if (row?.value) {
+          const etag = `W/"${row.updated_at}"`;
+          if (request.headers.get('If-None-Match') === etag) {
+            return new Response(null, { status: 304, headers: { ETag: etag, 'Cache-Control': 'public, max-age=30', ...CORS_HEADERS } });
+          }
           return new Response(row.value, {
             status: 200,
-            headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'public, max-age=30', ...CORS_HEADERS }
+            headers: { 'Content-Type': 'application/json; charset=utf-8', ETag: etag, 'Cache-Control': 'public, max-age=30', ...CORS_HEADERS }
           });
         }
         const fresh = await collectAndPersist(env, 'initial');
@@ -952,16 +1257,20 @@ export default {
       }
 
       if (pathname === '/api/occurrences' && request.method === 'GET') {
-        const row = await env.DB.prepare("SELECT value FROM kv_store WHERE key = 'occurrences_latest'").first();
+        const row = await env.DB.prepare("SELECT value, updated_at FROM kv_store WHERE key = 'occurrences_latest'").first();
         if (!row?.value) return jsonResponse({ total: 0, items: [] });
         const mun = url.searchParams.get('municipio') || '';
         const bairro = url.searchParams.get('bairro') || '';
         const tipo = url.searchParams.get('tipo') || '';
         const q = url.searchParams.get('q') || '';
         if (!mun && !bairro && !tipo && !q) {
+          const etag = `W/"${row.updated_at}"`;
+          if (request.headers.get('If-None-Match') === etag) {
+            return new Response(null, { status: 304, headers: { ETag: etag, 'Cache-Control': 'public, max-age=30', ...CORS_HEADERS } });
+          }
           return new Response(row.value, {
             status: 200,
-            headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'public, max-age=30', ...CORS_HEADERS }
+            headers: { 'Content-Type': 'application/json; charset=utf-8', ETag: etag, 'Cache-Control': 'public, max-age=30', ...CORS_HEADERS }
           });
         }
         const parsed = JSON.parse(row.value);
@@ -983,6 +1292,13 @@ export default {
         const spark = url.searchParams.get('spark') === '1';
         const data = await queryD1History(env, range, municipio, spark);
         return jsonResponse(data, 200, 30);
+      }
+
+      if (pathname === '/api/analytics' && request.method === 'GET') {
+        const days = url.searchParams.get('days') || '7';
+        const municipio = url.searchParams.get('municipio') || '';
+        const data = await queryD1Analytics(env, days, municipio);
+        return jsonResponse(data, 200, 60);
       }
 
       if (pathname === '/api/refresh' && request.method === 'POST') {

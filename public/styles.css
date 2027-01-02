@@ -1988,3 +1988,218 @@ button, input, select {
 @media (max-width: 420px) {
   .countdown-label { display: none; }
 }
+
+/* ========================================================================== */
+/*                           v6.0 ANALYTICS, ONS & STORM                      */
+/* ========================================================================== */
+
+.kpi-anomaly-wrap { margin-top: 4px; }
+.anomaly-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+.anomaly-pill.is-abaixo { background: var(--success-soft); color: var(--success); }
+.anomaly-pill.is-normal { background: var(--surface-alt); color: var(--text-secondary); border: 1px solid var(--border); }
+.anomaly-pill.is-acima { background: var(--warn-soft); color: var(--warn); }
+.anomaly-pill.is-critico { background: var(--danger-soft); color: var(--danger); }
+
+.pulse-occ-diff {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 11.5px;
+  font-weight: 700;
+  margin-bottom: 8px;
+}
+.diff-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 8px;
+  border-radius: 8px;
+  font-variant-numeric: tabular-nums;
+}
+.diff-tag.is-new { background: rgba(37, 99, 235, 0.12); color: var(--primary); }
+.diff-tag.is-res { background: var(--success-soft); color: var(--success); }
+
+/* ONS Grid Card */
+.ons-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  background: linear-gradient(135deg, var(--surface) 0%, var(--surface-alt) 100%);
+}
+.ons-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.ons-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 14px;
+  font-weight: 800;
+}
+.ons-metrics {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+.ons-box {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 8px 10px;
+}
+.ons-box span { display: block; font-size: 11px; color: var(--text-muted); font-weight: 600; }
+.ons-box strong { display: block; font-size: 15px; font-weight: 800; font-variant-numeric: tabular-nums; margin-top: 2px; }
+.ons-mix-bar {
+  display: flex;
+  height: 10px;
+  border-radius: 999px;
+  overflow: hidden;
+  background: var(--surface-alt);
+  gap: 1px;
+}
+.ons-mix-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  font-weight: 600;
+}
+.ons-mix-legend span { display: inline-flex; align-items: center; gap: 5px; font-variant-numeric: tabular-nums; }
+.ons-swatch { width: 9px; height: 9px; border-radius: 3px; flex-shrink: 0; }
+
+/* Region 12h Storm Strip */
+.region-hourly-strip {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 4px;
+  margin-top: 6px;
+}
+.rh-chip {
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  padding: 4px 3px;
+  text-align: center;
+  font-size: 10px;
+  line-height: 1.25;
+  font-variant-numeric: tabular-nums;
+}
+.rh-chip strong { display: block; font-size: 10.5px; color: var(--text); }
+.rh-chip span { display: block; color: var(--text-muted); }
+.rh-chip.is-storm {
+  background: rgba(234, 88, 12, 0.14);
+  border-color: rgba(234, 88, 12, 0.45);
+}
+.rh-chip.is-storm strong { color: var(--danger); }
+
+/* Occurrence NEW / GROW pills */
+.pill-new { background: rgba(37, 99, 235, 0.15); color: #2563eb; border: 1px solid rgba(37, 99, 235, 0.35); }
+[data-theme="dark"] .pill-new { color: #60a5fa; }
+.pill-grow { background: rgba(234, 88, 12, 0.15); color: #ea580c; border: 1px solid rgba(234, 88, 12, 0.35); }
+[data-theme="dark"] .pill-grow { color: #fb923c; }
+
+/* Hourly Profile & D1 Analytics */
+.hourly-meta-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.hm-pill {
+  padding: 4px 9px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 700;
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+.hm-pill.is-worst { background: var(--danger-soft); color: var(--danger); border-color: rgba(220,38,38,0.3); }
+.hm-pill.is-best { background: var(--success-soft); color: var(--success); border-color: rgba(22,163,74,0.3); }
+
+.rel-list, .bulletin-list {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.rel-row {
+  border: 1px solid var(--border);
+  background: var(--surface-alt);
+  border-radius: 10px;
+  padding: 8px 10px;
+  cursor: pointer;
+  text-align: left;
+  width: 100%;
+  transition: border-color 0.15s;
+}
+.rel-row:hover { border-color: var(--primary); }
+.rel-row-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--text);
+}
+.rel-row-sub {
+  display: flex;
+  justify-content: space-between;
+  font-size: 11px;
+  color: var(--text-muted);
+  margin: 3px 0 5px;
+  font-variant-numeric: tabular-nums;
+}
+.rel-bar {
+  height: 5px;
+  border-radius: 999px;
+  background: var(--border);
+  overflow: hidden;
+}
+.rel-bar-fill { height: 100%; border-radius: 999px; }
+
+.bulletin-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: 9px;
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.bulletin-time { font-weight: 700; color: var(--text); }
+.bulletin-meta { font-size: 11px; color: var(--text-muted); }
+.bulletin-right { text-align: right; display: flex; align-items: center; gap: 7px; }
+.bulletin-val { font-weight: 800; color: var(--text); }
+.bulletin-delta {
+  font-size: 11px;
+  font-weight: 800;
+  padding: 2px 6px;
+  border-radius: 6px;
+  min-width: 48px;
+  text-align: center;
+}
+.bulletin-delta.up { background: var(--danger-soft); color: var(--danger); }
+.bulletin-delta.down { background: var(--success-soft); color: var(--success); }
+.bulletin-delta.flat { background: var(--surface); color: var(--text-muted); }
+
+@media (max-width: 960px) {
+  .ons-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
