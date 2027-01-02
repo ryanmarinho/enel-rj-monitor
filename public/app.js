@@ -1,4 +1,4 @@
-/* Monitor Enel RJ v6.3 — Ultra-Lean Edge, Preconnect, Memoized Search & Lazy Occurrences */
+/* Monitor Enel RJ v6.4 — Ultra-Lean Edge, Eco 4G Blackout Mode & O(1) Lookups */
 
 const CLOUDFLARE_API = 'https://enel-rj-monitor.ryanmarinho.workers.dev';
 const CLOUD_RAW_BASE = 'https://raw.githubusercontent.com/ryanmarinho/enel-rj-monitor/data';
@@ -37,6 +37,7 @@ const RISK_LABEL = {
 
 const LS = {
   theme: 'enelrj_theme',
+  eco: 'enelrj_eco_v1',
   favorites: 'enelrj_favorites_v1',
   homeFav: 'enelrj_home_fav_v1',
   diary: 'enelrj_diary_v1',
@@ -150,11 +151,59 @@ const state = {
   lastCheckedAt: null,
   lastSavedEnelUpdate: '',
   dirty: { cidades: true, ocorrencias: true, historico: true, diario: true },
+  munByNorm: new Map(),
+  ecoMode: false,
   occLoaded: false,
   occPromise: null,
   chartJsPromise: null,
   deferredInstallPrompt: null
 };
+
+function getPollIntervalMs() {
+  return state.ecoMode ? 15 * 60 * 1000 : POLL_MS;
+}
+
+function rebuildSnapshotIndexes() {
+  state.munByNorm = new Map();
+  for (const m of state.snapshot?.municipalities || []) {
+    state.munByNorm.set(normalize(m.municipio), m);
+  }
+}
+
+function initEcoMode() {
+  const saved = localStorage.getItem(LS.eco);
+  state.ecoMode = saved !== null ? saved === '1' : Boolean(navigator.connection?.saveData);
+  applyEcoMode(false);
+}
+
+function applyEcoMode(notify = false) {
+  const btn = $('btn-eco');
+  if (btn) {
+    btn.classList.toggle('is-eco-on', state.ecoMode);
+    btn.setAttribute('aria-pressed', String(state.ecoMode));
+    btn.title = state.ecoMode
+      ? 'Modo Economia 4G ATIVO (clique para voltar ao mapa completo)'
+      : 'Ativar Modo Economia 4G/5G (sem tiles de mapa, ideal em apagão)';
+  }
+  const mapEl = $('leaflet-map');
+  if (mapEl) mapEl.classList.toggle('is-eco-map', state.ecoMode);
+
+  if (state.map && state.baseTiles) {
+    if (state.ecoMode) {
+      if (state.map.hasLayer(state.baseTiles)) state.map.removeLayer(state.baseTiles);
+      if (state.radarOn) toggleRainRadar();
+    } else if (!state.map.hasLayer(state.baseTiles)) {
+      state.baseTiles.addTo(state.map);
+    }
+  }
+  if (notify) {
+    showToast(
+      state.ecoMode
+        ? '🌿 Modo Economia 4G ativado: mapa vetorial sem tiles PNG e menor uso de dados/bateria.'
+        : 'Modo completo restaurado (tiles de mapa e atualização a cada 5 min).'
+    );
+  }
+}
 
 function ensureChartJs() {
   if (typeof Chart !== 'undefined') return Promise.resolve(true);
@@ -522,7 +571,7 @@ async function loadData(forceLive = false) {
           if (refRes?.checkedAt) state.lastCheckedAt = refRes.checkedAt;
           if (refRes?.unchanged && state.snapshot) {
             state.lastFetchAt = Date.now();
-            state.nextRefreshAt = Date.now() + POLL_MS;
+            state.nextRefreshAt = Date.now() + getPollIntervalMs();
             updateDataAgeBadge();
             showToast(`Verificado agora — último boletim Enel continua ${refRes.enelLastUpdate || prevEnelUpdate}.`);
             return;
@@ -576,10 +625,11 @@ async function loadData(forceLive = false) {
       } catch {}
     }
 
+    rebuildSnapshotIndexes();
     $('status-banner').hidden = true;
     restoreModeBadge();
     state.lastFetchAt = Date.now();
-    state.nextRefreshAt = Date.now() + POLL_MS;
+    state.nextRefreshAt = Date.now() + getPollIntervalMs();
 
     checkFavoriteAlerts();
     renderAll();
@@ -901,7 +951,7 @@ function getScopedMetrics() {
   }
 
   const mNorm = normalize(state.selectedMunicipio);
-  const mun = snap.municipalities.find(m => normalize(m.municipio) === mNorm);
+  const mun = state.munByNorm.get(mNorm) || snap.municipalities.find(m => normalize(m.municipio) === mNorm);
   const regW = findRegionWeather(mun?.regionId);
 
   if (!state.selectedBairro) {
@@ -1794,7 +1844,7 @@ async function selectLocation(municipio, bairro = null) {
   await Promise.all([loadHistory(), loadAnalytics(), municipio ? ensureOccurrencesLoaded() : null].filter(Boolean));
 
   if (municipio) {
-    const munObj = state.snapshot?.municipalities?.find(m => normalize(m.municipio) === normalize(municipio));
+    const munObj = state.munByNorm.get(normalize(municipio)) || state.snapshot?.municipalities?.find(m => normalize(m.municipio) === normalize(municipio));
     if (munObj?.idMunicipio) {
       await drillIntoMunicipioOnMap(munObj);
     }
@@ -1820,7 +1870,9 @@ function initMap() {
   state.baseTiles = L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
     attribution: '&copy; OpenStreetMap | Dados: Enel RJ',
     maxZoom: 19
-  }).addTo(state.map);
+  });
+  if (!state.ecoMode) state.baseTiles.addTo(state.map);
+  else $('leaflet-map')?.classList.add('is-eco-map');
   state.map.on('zoomend', () => {
     if (state.showHotspots && !state.bairrosLayer) renderHotspotMarkers();
   });
@@ -2998,6 +3050,13 @@ function bindEvents() {
 
   $('btn-inmet-details').addEventListener('click', () => switchTab('cidades'));
 
+  $('btn-eco')?.addEventListener('click', () => {
+    state.ecoMode = !state.ecoMode;
+    localStorage.setItem(LS.eco, state.ecoMode ? '1' : '0');
+    state.nextRefreshAt = Date.now() + getPollIntervalMs();
+    applyEcoMode(true);
+  });
+
   $('btn-theme').addEventListener('click', () => {
     const curr = document.documentElement.getAttribute('data-theme');
     applyTheme(curr === 'dark' ? 'light' : 'dark');
@@ -3274,7 +3333,7 @@ function bindEvents() {
     }
 
     if (remain === 0) {
-      state.nextRefreshAt = Date.now() + POLL_MS;
+      state.nextRefreshAt = Date.now() + getPollIntervalMs();
       loadData(false);
     }
   }, 1000);
@@ -3293,6 +3352,7 @@ function bindEvents() {
 
 async function bootstrap() {
   initTheme();
+  initEcoMode();
   registerPwa();
   setupSearch();
   bindEvents();
@@ -3304,6 +3364,7 @@ async function bootstrap() {
     const cachedOcc = localStorage.getItem(LS.lastOcc);
     if (cachedSnap) {
       state.snapshot = JSON.parse(cachedSnap);
+      rebuildSnapshotIndexes();
       state.occurrences = cachedOcc ? JSON.parse(cachedOcc) : [];
       renderAll();
     }
@@ -3313,8 +3374,8 @@ async function bootstrap() {
   // Parallel boot burst: Favorites, Diary, and Live Data + History + Analytics all fire together!
   await Promise.all([loadFavorites(), loadDiary(), loadData(false)]);
 
-  // Warm Chart.js & occurrences silently during idle time so opening Gráficos/Ocorrências is instantaneous
-  if ('requestIdleCallback' in window) {
+  // Warm Chart.js & occurrences silently during idle time (skipped in Eco 4G mode to save mobile data!)
+  if (!state.ecoMode && 'requestIdleCallback' in window) {
     requestIdleCallback(() => {
       ensureChartJs();
       ensureOccurrencesLoaded();

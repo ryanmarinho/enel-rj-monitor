@@ -1,5 +1,5 @@
-const CACHE_SHELL = 'enel-rj-shell-v14';
-const CACHE_GEO = 'enel-rj-geo-v2';
+const CACHE_SHELL = 'enel-rj-shell-v15';
+const CACHE_GEO = 'enel-rj-geo-v3';
 const CACHE_DATA = 'enel-rj-data-v1';
 
 const SHELL_ASSETS = [

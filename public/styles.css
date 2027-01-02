@@ -1696,7 +1696,6 @@ button, input, select {
   gap: 12px;
 }
 
-.breakdown-wrap { display: flex; flex-direction: column; gap: 14px; }
 .bd-group-title { font-size: 12px; font-weight: 700; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.04em; margin-bottom: 6px; }
 .bd-row { margin-bottom: 7px; }
 .bd-row-head { display: flex; justify-content: space-between; font-size: 12.5px; margin-bottom: 3px; }
@@ -2204,4 +2203,22 @@ button, input, select {
 
 @media (max-width: 960px) {
   .ons-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .eco-label { display: none; }
+}
+
+/* Modo Economia 4G/5G (Blackout Mode) */
+.eco-btn { gap: 4px; font-size: 12px; font-weight: 700; }
+.eco-btn.is-eco-on {
+  background: var(--success-soft);
+  border-color: rgba(22, 163, 74, 0.5);
+  color: var(--success);
+}
+.leaflet-container.is-eco-map {
+  background-color: #eef3f9;
+  background-image: radial-gradient(rgba(100, 116, 139, 0.22) 1px, transparent 1px);
+  background-size: 18px 18px;
+}
+[data-theme="dark"] .leaflet-container.is-eco-map {
+  background-color: #0b1220;
+  background-image: radial-gradient(rgba(148, 163, 184, 0.16) 1px, transparent 1px);
 }
