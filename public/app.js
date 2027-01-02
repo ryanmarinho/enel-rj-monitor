@@ -1,4 +1,4 @@
-/* Monitor Enel RJ v6.2 — Lean Edge + Instant Parallel Boot + Lazy Chart.js */
+/* Monitor Enel RJ v6.3 — Ultra-Lean Edge, Preconnect, Memoized Search & Lazy Occurrences */
 
 const CLOUDFLARE_API = 'https://enel-rj-monitor.ryanmarinho.workers.dev';
 const CLOUD_RAW_BASE = 'https://raw.githubusercontent.com/ryanmarinho/enel-rj-monitor/data';
@@ -150,6 +150,8 @@ const state = {
   lastCheckedAt: null,
   lastSavedEnelUpdate: '',
   dirty: { cidades: true, ocorrencias: true, historico: true, diario: true },
+  occLoaded: false,
+  occPromise: null,
   chartJsPromise: null,
   deferredInstallPrompt: null
 };
@@ -171,13 +173,20 @@ function ensureChartJs() {
 
 const $ = id => document.getElementById(id);
 
+const _normCache = new Map();
 function normalize(str) {
-  return String(str || '')
+  const key = String(str || '');
+  const hit = _normCache.get(key);
+  if (hit !== undefined) return hit;
+  const val = key
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '')
     .replace(/[^a-z0-9]+/gi, ' ')
     .trim()
     .toLowerCase();
+  if (_normCache.size >= 2500) _normCache.clear();
+  _normCache.set(key, val);
+  return val;
 }
 
 function fmtInt(n) {
@@ -458,6 +467,38 @@ async function fetchJsonWithEtag(url, timeoutMs, prevEtag) {
   }
 }
 
+async function ensureOccurrencesLoaded(force = false) {
+  if (!force && state.occLoaded && state.occurrences.length > 0) return;
+  if (state.occPromise && !force) return state.occPromise;
+  state.occPromise = (async () => {
+    try {
+      if (hasBackendApi()) {
+        const occRes = await fetchJsonWithEtag(apiUrl('/api/occurrences'), 12000, force ? '' : state.lastOccEtag);
+        if (!occRes.notModified && occRes.data) {
+          state.occurrences = occRes.data.items || [];
+          state.lastOccEtag = occRes.etag;
+          try { localStorage.setItem(LS.lastOcc, JSON.stringify(state.occurrences.slice(0, 600))); } catch {}
+        }
+      } else {
+        const occ = await fetchFreshestCloudJson('occurrences.json', force);
+        state.occurrences = occ.items || [];
+      }
+      state.occLoaded = true;
+      state.dirty.ocorrencias = true;
+      if (isTabVisible('ocorrencias')) {
+        state.dirty.ocorrencias = false;
+        renderOccurrences();
+      }
+      if (state.selectedMunicipio) renderKpis();
+    } catch (err) {
+      console.warn('Falha ao carregar ocorrências:', err);
+    } finally {
+      state.occPromise = null;
+    }
+  })();
+  return state.occPromise;
+}
+
 async function loadData(forceLive = false) {
   const refreshBtn = $('btn-refresh');
   refreshBtn.classList.add('is-spinning');
@@ -466,6 +507,8 @@ async function loadData(forceLive = false) {
   try {
     let histPromise = null;
     let analyticsPromise = null;
+    let occPromise = null;
+    const needOccNow = forceLive || Boolean(state.selectedMunicipio) || isTabVisible('ocorrencias');
 
     if (hasBackendApi()) {
       try {
@@ -478,7 +521,6 @@ async function loadData(forceLive = false) {
           const refRes = await fetchJsonWithTimeout(apiUrl('/api/refresh'), 35000, { method: 'POST' });
           if (refRes?.checkedAt) state.lastCheckedAt = refRes.checkedAt;
           if (refRes?.unchanged && state.snapshot) {
-            // Fast path: Enel bulletin unchanged — skip re-downloading 330KB!
             state.lastFetchAt = Date.now();
             state.nextRefreshAt = Date.now() + POLL_MS;
             updateDataAgeBadge();
@@ -486,20 +528,16 @@ async function loadData(forceLive = false) {
             return;
           }
         }
-        // Single parallel burst: latest + occurrences + history + analytics simultaneously!
+        // Single parallel burst: only fetch /api/occurrences immediately when needed (saves ~115KB on initial RJ boot!)
         histPromise = loadHistory();
         analyticsPromise = loadAnalytics();
-        const [snapRes, occRes] = await Promise.all([
-          fetchJsonWithEtag(apiUrl('/api/latest'), 12000, forceLive ? '' : state.lastSnapEtag),
-          fetchJsonWithEtag(apiUrl('/api/occurrences'), 12000, forceLive ? '' : state.lastOccEtag)
-        ]);
+        if (needOccNow) occPromise = ensureOccurrencesLoaded(forceLive);
+        else state.occLoaded = false;
+
+        const snapRes = await fetchJsonWithEtag(apiUrl('/api/latest'), 12000, forceLive ? '' : state.lastSnapEtag);
         if (!snapRes.notModified && snapRes.data) {
           state.snapshot = snapRes.data;
           state.lastSnapEtag = snapRes.etag;
-        }
-        if (!occRes.notModified && occRes.data) {
-          state.occurrences = occRes.data.items || [];
-          state.lastOccEtag = occRes.etag;
         }
         if (!forceLive && state.mode === 'cloudflare-d1') syncHealthMetaBackground();
       } catch (apiErr) {
@@ -513,6 +551,7 @@ async function loadData(forceLive = false) {
           ]);
           state.snapshot = snap;
           state.occurrences = occ.items || [];
+          state.occLoaded = true;
           histPromise = loadHistory();
         } else {
           throw apiErr;
@@ -525,6 +564,7 @@ async function loadData(forceLive = false) {
       ]);
       state.snapshot = snap;
       state.occurrences = occ.items || [];
+      state.occLoaded = true;
       histPromise = loadHistory();
     }
 
@@ -533,7 +573,6 @@ async function loadData(forceLive = false) {
       state.lastSavedEnelUpdate = curEnelKey;
       try {
         localStorage.setItem(LS.lastSnap, JSON.stringify(state.snapshot));
-        localStorage.setItem(LS.lastOcc, JSON.stringify(state.occurrences.slice(0, 600)));
       } catch {}
     }
 
@@ -544,7 +583,7 @@ async function loadData(forceLive = false) {
 
     checkFavoriteAlerts();
     renderAll();
-    await Promise.all([histPromise, analyticsPromise].filter(Boolean));
+    await Promise.all([histPromise, analyticsPromise, occPromise].filter(Boolean));
 
     if (forceLive) {
       const curEnelUpdate = state.snapshot?.meta?.enelLastUpdate || '';
@@ -1752,7 +1791,7 @@ async function selectLocation(municipio, bairro = null) {
   renderScopeHeader();
   renderKpis();
   renderOccurrences();
-  await Promise.all([loadHistory(), loadAnalytics()]);
+  await Promise.all([loadHistory(), loadAnalytics(), municipio ? ensureOccurrencesLoaded() : null].filter(Boolean));
 
   if (municipio) {
     const munObj = state.snapshot?.municipalities?.find(m => normalize(m.municipio) === normalize(municipio));
@@ -2880,6 +2919,7 @@ function flushTabRender(tab) {
     renderRegionsAndCities();
   } else if (tab === 'ocorrencias' && state.dirty.ocorrencias) {
     state.dirty.ocorrencias = false;
+    if (!state.occLoaded) ensureOccurrencesLoaded();
     renderOccurrences();
   } else if (tab === 'historico' && state.dirty.historico) {
     renderCharts();
@@ -3079,7 +3119,11 @@ function bindEvents() {
   $('btn-occ-more').addEventListener('click', () => { state.occPageLimit += 60; renderOccurrences(); });
 
   $('btn-export-occ').addEventListener('click', () => {
-    const rows = getFilteredOccurrences().map(o => [o.n, o.m, o.b, o.a, o.d, o.fx, o.dt, o.pr, o.ov ? 'ATRASADA' : 'OK', o.c, o.tp, o.st, o.chi]);
+    const rows = getFilteredOccurrences().map(o => [
+      o.n, o.m, o.b, o.a, o.d,
+      o.fx || BUCKET_META.find(b => b.key === bucketForHours(o.d))?.label || '',
+      o.dt, o.pr || '', o.ov ? 'ATRASADA' : 'OK', o.c, o.tp || 'Não Programado', o.st, o.chi || 0
+    ]);
     downloadCsv(`enel-rj-ocorrencias-${new Date().toISOString().slice(0, 10)}.csv`,
       ['Ocorrencia', 'Municipio', 'Bairro', 'Afetados', 'Duracao_h', 'Faixa', 'Inicio', 'Previsao', 'Prazo', 'Causa', 'Tipo', 'Status', 'CHI'], rows);
   });
@@ -3099,7 +3143,8 @@ function bindEvents() {
   });
 
   // Personal Diary actions
-  $('btn-start-outage').addEventListener('click', () => {
+  $('btn-start-outage').addEventListener('click', async () => {
+    if (!state.occLoaded) await ensureOccurrencesLoaded();
     const mun = $('diary-quick-mun').value.trim() || state.selectedMunicipio || state.favorites[0]?.municipio || 'Rio de Janeiro (Enel RJ)';
     const bairro = $('diary-quick-bairro').value.trim() || state.selectedBairro || state.favorites[0]?.bairro || '';
     const match = findMatchingEnelOccurrence(mun, bairro);
@@ -3268,9 +3313,12 @@ async function bootstrap() {
   // Parallel boot burst: Favorites, Diary, and Live Data + History + Analytics all fire together!
   await Promise.all([loadFavorites(), loadDiary(), loadData(false)]);
 
-  // Warm Chart.js silently during idle time so opening Gráficos is instantaneous
+  // Warm Chart.js & occurrences silently during idle time so opening Gráficos/Ocorrências is instantaneous
   if ('requestIdleCallback' in window) {
-    requestIdleCallback(() => ensureChartJs(), { timeout: 4000 });
+    requestIdleCallback(() => {
+      ensureChartJs();
+      ensureOccurrencesLoaded();
+    }, { timeout: 3500 });
   }
 
   // URL deep-link support (?cidade=Maricá&bairro=Ponta Negra)

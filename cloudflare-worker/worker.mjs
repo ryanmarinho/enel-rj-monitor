@@ -433,20 +433,25 @@ async function fetchMunicipioOccPage(municipio, page = 1) {
   const payload = await fetchJsonSafe(`${ENEL_SERVLET}?${params.toString()}`, HEADERS_JSON, 10000);
   const rows = Array.isArray(payload?.data) ? payload.data : [];
   return {
-    rows: rows.map(row => ({
-      n: String(row.numeroOcorrencia || '').trim(),
-      m: String(row.municipio || municipio).trim(),
-      b: String(row.bairro || 'Não informado').trim() || 'Não informado',
-      a: Number(row.totalAfetados) || 0,
-      d: Number((Number(row.duracaoOcorrencia) || 0).toFixed(2)),
-      fx: String(row.faixaDuracaoOcorrencia || '').trim(),
-      dt: String(row.dataHora || '').trim(),
-      pr: String(row.previsao || '').trim(),
-      c: String(row.causa || 'Não informada').trim() || 'Não informada',
-      tp: String(row.tipo || 'Não Programado').trim() || 'Não Programado',
-      st: String(row.status || 'Em análise').trim() || 'Em análise',
-      chi: Number((Number(row.chi) || 0).toFixed(1))
-    })),
+    rows: rows.map(row => {
+      const tp = String(row.tipo || 'Não Programado').trim() || 'Não Programado';
+      const pr = String(row.previsao || '').trim();
+      const chi = Number((Number(row.chi) || 0).toFixed(1));
+      const item = {
+        n: String(row.numeroOcorrencia || '').trim(),
+        m: String(row.municipio || municipio).trim(),
+        b: String(row.bairro || 'Não informado').trim() || 'Não informado',
+        a: Number(row.totalAfetados) || 0,
+        d: Number((Number(row.duracaoOcorrencia) || 0).toFixed(2)),
+        dt: String(row.dataHora || '').trim(),
+        c: String(row.causa || 'Não informada').trim() || 'Não informada',
+        st: String(row.status || 'Em análise').trim() || 'Em análise'
+      };
+      if (pr) item.pr = pr;
+      if (isScheduledType(tp)) item.tp = tp;
+      if (chi > 0) item.chi = chi;
+      return item;
+    }),
     hasNext: Boolean(payload?.meta?.hasNext)
   };
 }
@@ -560,7 +565,7 @@ async function collectAndPersist(env, reason = 'cron') {
 
   // ULTRA-LEAN FAST PATH (v6.2): Enel publishes every ~15 min. When bulletin is unchanged,
   // ONLY touch tiny 200B health_meta (1 row write, 0 snapshot rewrite, keep Edge Cache 100% HOT!).
-  if (curEnelUpdate && healthMeta?.v62Ready && healthMeta.enelLastUpdate === curEnelUpdate) {
+  if (curEnelUpdate && healthMeta?.v63Ready && healthMeta.enelLastUpdate === curEnelUpdate) {
     const updatedMeta = { ...healthMeta, lastCheckedAt: collectedAt };
     await env.DB.prepare(
       "INSERT INTO kv_store (key, value, updated_at) VALUES ('health_meta', ?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at"
@@ -710,7 +715,7 @@ async function collectAndPersist(env, reason = 'cron') {
       globalBuckets[bKey] += occ.a;
       const scheduled = isScheduledType(occ.tp);
       if (scheduled) munProg++; else munEmerg++;
-      munChi += occ.chi; globalChi += occ.chi;
+      munChi += (occ.chi || 0); globalChi += (occ.chi || 0);
       munDurSum += occ.d; globalDurSum += occ.d; globalDurCount++;
       if (occ.d > munMaxDur) munMaxDur = occ.d;
       if (occ.d > globalMaxDur) {
@@ -755,7 +760,7 @@ async function collectAndPersist(env, reason = 'cron') {
       }
       const ba = bairroAgg.get(bNorm);
       ba.afetados += occ.a; ba.ocorrencias++;
-      ba.chi = Number((ba.chi + occ.chi).toFixed(1));
+      ba.chi = Number((ba.chi + (occ.chi || 0)).toFixed(1));
       if (occ.ov) ba.atrasadas++;
       if (scheduled) ba.programadas++; else ba.emergenciais++;
       if (occ.d > ba.maxDuracao) ba.maxDuracao = occ.d;
@@ -1058,7 +1063,7 @@ async function collectAndPersist(env, reason = 'cron') {
     snapshotCount,
     lastPruneDay,
     lastRelAt,
-    v62Ready: true
+    v63Ready: true
   };
 
   await env.DB.batch([
@@ -1442,7 +1447,7 @@ export default {
             ok: true,
             service: 'enel-rj-monitor',
             mode: 'cloudflare-d1',
-            d1Optimization: 'v6.2-lean-edge',
+            d1Optimization: 'v6.3-ultra-lean',
             cron: '*/5 * * * *',
             collectedAt: hm.lastCheckedAt || hm.collectedAt || null,
             enelLastUpdate: hm.enelLastUpdate || '',
@@ -1541,7 +1546,7 @@ export default {
         const hm = hmRow?.value ? JSON.parse(hmRow.value) : null;
         const lastCheckIso = hm?.lastCheckedAt || hm?.collectedAt || null;
         const ageMs = lastCheckIso ? (Date.now() - Date.parse(lastCheckIso)) : Infinity;
-        if (ageMs < 45 * 1000 && hm?.v62Ready) {
+        if (ageMs < 45 * 1000 && hm?.v63Ready) {
           return jsonResponse({ ok: true, throttled: true, ageSec: Math.round(ageMs / 1000), checkedAt: lastCheckIso, enelLastUpdate: hm?.enelLastUpdate || '' });
         }
         const res = await collectAndPersist(env, 'manual');
